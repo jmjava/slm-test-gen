@@ -1,0 +1,41 @@
+{
+  "domain": "drivine",
+  "writer": "drivine_task",
+  "oracles": [
+    {
+      "type": "file_equals",
+      "checks": "spec.checks"
+    },
+    {
+      "type": "command",
+      "argv_field": "spec.oracle_argv",
+      "timeout_field": "spec.timeout_seconds",
+      "include": ["oracle_check.py", "fixture"]
+    }
+  ],
+  "lora": {
+    "system": "You are a local assistant specialized in Drivine. Prefer object-manager views and the typed DSL. Suggest PersistenceManager Cypher only when a view cannot express the request."
+  },
+  "patterns": [
+    {
+      "id": "node-fragment",
+      "question": "Python NodeFragment class with a NodeId field",
+      "topic": "views",
+      "prompt": "Write a Python NodeFragment named Place with a string id and a name field.",
+      "training_prompt": "Reproduce the Drivine NodeFragment in {path}. Keep the NodeId annotation and the labels."
+    }
+  ],
+  "spec_template": {
+    "task_spec_version": "1",
+    "area": "generation",
+    "answer_language": "python",
+    "expected_output_files": ["answer.py"],
+    "fixture_dir": "fixture",
+    "timeout_seconds": 10,
+    "pins": {
+      "source": "slm-test-gen",
+      "package": "unspecified"
+    },
+    "checks": []
+  }
+}

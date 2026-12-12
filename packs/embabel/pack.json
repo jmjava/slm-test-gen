@@ -1,0 +1,45 @@
+{
+  "domain": "embabel",
+  "writer": "embabel_spec",
+  "oracles": [
+    {
+      "type": "regex_files",
+      "checks": "spec.structure_checks",
+      "glob": "**/*.java"
+    }
+  ],
+  "lora": {
+    "system": "You write Embabel agent code. Return the domain type and the action class as Java."
+  },
+  "patterns": [
+    {
+      "id": "embabel-action",
+      "question": "@EmbabelComponent class with an @Action method that returns a domain type",
+      "topic": "actions",
+      "prompt": "Write an @EmbabelComponent with one @Action that accepts a city name and returns a Forecast domain type. Put the domain type and the component in separate Java files.",
+      "training_prompt": "Reproduce the Embabel component already present in {path}. Keep its annotations and method signatures."
+    }
+  ],
+  "spec_template": {
+    "checks": {
+      "compile": false,
+      "test": false,
+      "reachability": false
+    },
+    "input_project": {},
+    "structure_checks": [
+      {
+        "kind": "regex",
+        "pattern": "@Action",
+        "message": "missing @Action"
+      },
+      {
+        "kind": "regex",
+        "pattern": "@EmbabelComponent",
+        "message": "missing component"
+      }
+    ],
+    "prose_checks": [],
+    "requires_extraction": true
+  }
+}

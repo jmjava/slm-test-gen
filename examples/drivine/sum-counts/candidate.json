@@ -1,0 +1,28 @@
+{
+  "domain": "drivine",
+  "task_id": "sum-counts",
+  "split": "test",
+  "source_pin": "slm-test-gen example; not a drivine-slm pilot task",
+  "topic": "query",
+  "prompt": "Read counts from fixture/data.json and write answer.txt as the decimal sum of the counts array followed by a newline.",
+  "spec": {
+    "task_spec_version": "1",
+    "area": "query",
+    "answer_language": "text",
+    "expected_output_files": ["answer.txt"],
+    "fixture_dir": "fixture",
+    "oracle_argv": ["python3", "oracle_check.py"],
+    "timeout_seconds": 10,
+    "pins": {
+      "source": "slm-test-gen/examples/drivine/sum-counts",
+      "package": "python-stdlib-example-v1"
+    },
+    "checks": [
+      {
+        "type": "file_equals",
+        "path": "answer.txt",
+        "expected_content": "42\n"
+      }
+    ]
+  }
+}

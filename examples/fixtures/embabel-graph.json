@@ -1,0 +1,18 @@
+{
+  "source": [
+    {
+      "question": "@EmbabelComponent class with an @Action method that returns a domain type",
+      "matched": true,
+      "query_text": "src/Greeter.java\nsrc/Shared.java",
+      "source_files": ["src/Greeter.java", "src/Shared.java"]
+    }
+  ],
+  "train": [
+    {
+      "question": "@EmbabelComponent class with an @Action method that returns a domain type",
+      "matched": true,
+      "query_text": "copied/Shared.java\nnotes/ActionNotes.java",
+      "source_files": ["copied/Shared.java", "notes/ActionNotes.java", "missing/NoSuch.java"]
+    }
+  ]
+}

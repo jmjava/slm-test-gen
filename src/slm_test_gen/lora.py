@@ -1,0 +1,158 @@
+"""Write LoRA rows from the training split only."""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+
+from slm_test_gen.corpus import Document, duplicate_hits
+from slm_test_gen.gate import answer_leaks
+from slm_test_gen.oracles import run_oracles
+from slm_test_gen.pack import Candidate, Pack, iter_candidates, load_candidate
+
+
+def export_lora(
+    pack: Pack,
+    candidates_dir: Path,
+    holdout: list[Document],
+    out_path: Path,
+    *,
+    formats: tuple[str, ...],
+    threshold: float,
+    allow_empty_holdout: bool,
+) -> dict:
+    written: list[dict] = []
+    rejected: list[dict] = []
+    instruct_rows: list[dict] = []
+    message_rows: list[dict] = []
+    seen_ids: set[str] = set()
+
+    for directory in iter_candidates(candidates_dir):
+        candidate = load_candidate(directory)
+        reasons = _reasons(pack, candidate, holdout, threshold, allow_empty_holdout)
+        if reasons:
+            rejected.append({"task_id": candidate.task_id, "reasons": reasons})
+            continue
+        completion = _completion(candidate.root / "known_good")
+        row_id = _unique_id(candidate.task_id, seen_ids)
+        topic = candidate.topic or candidate.domain
+        if "instruct" in formats:
+            instruct_rows.append(
+                {
+                    "id": row_id,
+                    "topic": topic,
+                    "instruction": candidate.prompt,
+                    "response": completion,
+                }
+            )
+        if "messages" in formats:
+            messages = []
+            if pack.lora_system:
+                messages.append({"role": "system", "content": pack.lora_system})
+            messages.append({"role": "user", "content": candidate.prompt})
+            messages.append({"role": "assistant", "content": completion})
+            message_rows.append(
+                {
+                    "id": row_id,
+                    "topic": topic,
+                    "domain": candidate.domain,
+                    "source_pin": candidate.source_pin,
+                    "messages": messages,
+                }
+            )
+        written.append({"id": row_id, "task_id": candidate.task_id, "source_pin": candidate.source_pin})
+
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    outputs: dict[str, str] = {}
+    if "instruct" in formats:
+        target = out_path if out_path.suffix == ".jsonl" and "messages" not in formats else _sibling(out_path, ".jsonl")
+        if "messages" in formats and out_path.suffix == ".jsonl":
+            target = out_path
+        _write_jsonl(target, instruct_rows)
+        outputs["instruct"] = str(target)
+    if "messages" in formats:
+        if formats == ("messages",) and out_path.suffix == ".jsonl":
+            target = out_path
+        else:
+            target = _sibling(out_path, ".messages.jsonl")
+        _write_jsonl(target, message_rows)
+        outputs["messages"] = str(target)
+    report = {
+        "domain": pack.domain,
+        "formats": list(formats),
+        "outputs": outputs,
+        "written": written,
+        "rejected": rejected,
+        "holdout_check": "empty_allowed" if allow_empty_holdout and not holdout else "compared",
+    }
+    report_path = _sibling(out_path, ".report.json")
+    report_path.write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
+    report["report"] = str(report_path)
+    return report
+
+
+def _reasons(
+    pack: Pack,
+    candidate: Candidate,
+    holdout: list[Document],
+    threshold: float,
+    allow_empty_holdout: bool,
+) -> list[str]:
+    reasons: list[str] = []
+    if candidate.domain != pack.domain:
+        reasons.append(f"domain is {candidate.domain}; pack is {pack.domain}")
+    if candidate.split != "training":
+        reasons.append("split is test; LoRA export takes the training split")
+    if not holdout and not allow_empty_holdout:
+        reasons.append("holdout set is empty")
+    hits = duplicate_hits(candidate.prompt, holdout, threshold) if holdout else []
+    if hits:
+        reasons.append("near-duplicate of a holdout prompt")
+    good = candidate.root / "known_good"
+    if not good.is_dir() or not any(path.is_file() for path in good.rglob("*")):
+        reasons.append("known_good has no files")
+        return reasons
+    reasons.extend(answer_leaks(candidate))
+    outcome = run_oracles(pack, candidate, good)
+    if outcome.status == "fail":
+        reasons.append(f"known_good failed: {outcome.detail}")
+    elif outcome.status == "error":
+        reasons.append(f"known_good error: {outcome.detail}")
+    return reasons
+
+
+def _completion(answer_dir: Path) -> str:
+    files = sorted(path for path in answer_dir.rglob("*") if path.is_file())
+    if len(files) == 1:
+        return files[0].read_text(encoding="utf-8", errors="replace")
+    parts = []
+    for path in files:
+        rel = path.relative_to(answer_dir).as_posix()
+        body = path.read_text(encoding="utf-8", errors="replace").rstrip()
+        parts.append(f"```{rel}\n{body}\n```")
+    return "\n\n".join(parts)
+
+
+def _unique_id(task_id: str, seen: set[str]) -> str:
+    if task_id not in seen:
+        seen.add(task_id)
+        return task_id
+    number = 2
+    while f"{task_id}-{number}" in seen:
+        number += 1
+    ident = f"{task_id}-{number}"
+    seen.add(ident)
+    return ident
+
+
+def _sibling(path: Path, suffix: str) -> Path:
+    name = path.name
+    if name.endswith(".jsonl"):
+        name = name[: -len(".jsonl")]
+    return path.with_name(name + suffix)
+
+
+def _write_jsonl(path: Path, rows: list[dict]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    text = "".join(json.dumps(row, ensure_ascii=False) + "\n" for row in rows)
+    path.write_text(text, encoding="utf-8")

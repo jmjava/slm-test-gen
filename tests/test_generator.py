@@ -1,0 +1,376 @@
+"""Admission, Graphify classification, and LoRA export."""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "src"))
+
+from slm_test_gen.cli import main
+from slm_test_gen.corpus import load_corpus, near_duplicate
+from slm_test_gen.graphify import commands
+from slm_test_gen.oracles import run_oracles
+from slm_test_gen.pack import load_candidate, load_pack
+
+
+class GeneratorTest(unittest.TestCase):
+    def test_examples_admit(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            out = Path(tmp)
+            code = main(
+                [
+                    "admit",
+                    "--pack",
+                    str(ROOT / "packs/embabel"),
+                    "--candidate",
+                    str(ROOT / "examples/embabel/forecast-city"),
+                    "--corpus",
+                    str(ROOT / "examples/corpus/embabel"),
+                    "--out",
+                    str(out / "embabel"),
+                    "--records",
+                    str(out / "records"),
+                ]
+            )
+            self.assertEqual(code, 0)
+            spec = json.loads((out / "embabel" / "forecast-city.json").read_text(encoding="utf-8"))
+            self.assertEqual(spec["task_id"], "forecast-city")
+            self.assertIn("@Action", spec["prompt"])
+            self.assertNotIn("class ForecastAction", spec["prompt"])
+            self.assertTrue((out / "records" / "forecast-city.json").is_file())
+
+            code = main(
+                [
+                    "admit",
+                    "--pack",
+                    str(ROOT / "packs/drivine"),
+                    "--candidate",
+                    str(ROOT / "examples/drivine/sum-counts"),
+                    "--corpus",
+                    str(ROOT / "examples/corpus/drivine"),
+                    "--out",
+                    str(out / "drivine"),
+                ]
+            )
+            self.assertEqual(code, 0)
+            task = json.loads((out / "drivine" / "sum-counts" / "task.json").read_text(encoding="utf-8"))
+            self.assertEqual(task["task_spec_version"], "1")
+            self.assertEqual(task["checks"][0]["expected_content"], "42\n")
+            self.assertTrue((out / "drivine" / "sum-counts" / "oracle_check.py").is_file())
+            self.assertFalse((out / "drivine" / "sum-counts" / "known_good").exists())
+
+    def test_training_split_is_not_admitted(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            code = main(
+                [
+                    "admit",
+                    "--pack",
+                    str(ROOT / "packs/drivine"),
+                    "--candidate",
+                    str(ROOT / "examples/training/drivine/person-fragment"),
+                    "--corpus",
+                    str(ROOT / "examples/corpus/drivine"),
+                    "--out",
+                    str(Path(tmp) / "holdout"),
+                ]
+            )
+            self.assertEqual(code, 1)
+
+    def test_duplicate_and_leak_reject(self) -> None:
+        self.assertFalse(near_duplicate("short prompt", "a much longer training document about something else", 0.85))
+        self.assertTrue(near_duplicate("Write a Python NodeFragment named Person with a string id.", "Write a Python NodeFragment named Person with a string id.", 0.85))
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            corpus = root / "corpus"
+            corpus.mkdir()
+            prompt = (ROOT / "examples/embabel/forecast-city/candidate.json").read_text(encoding="utf-8")
+            prompt_text = json.loads(prompt)["prompt"]
+            (corpus / "train.jsonl").write_text(
+                json.dumps({"instruction": prompt_text, "response": "copied"}) + "\n",
+                encoding="utf-8",
+            )
+            code = main(
+                [
+                    "admit",
+                    "--pack",
+                    str(ROOT / "packs/embabel"),
+                    "--candidate",
+                    str(ROOT / "examples/embabel/forecast-city"),
+                    "--corpus",
+                    str(corpus),
+                    "--out",
+                    str(root / "out"),
+                ]
+            )
+            self.assertEqual(code, 1)
+            leaked = root / "leaked"
+            self._copy_candidate(ROOT / "examples/drivine/sum-counts", leaked)
+            raw = json.loads((leaked / "candidate.json").read_text(encoding="utf-8"))
+            raw["task_id"] = "sum-leaked"
+            raw["prompt"] = raw["prompt"] + "\n42"
+            (leaked / "candidate.json").write_text(json.dumps(raw), encoding="utf-8")
+            code = main(
+                [
+                    "admit",
+                    "--pack",
+                    str(ROOT / "packs/drivine"),
+                    "--candidate",
+                    str(leaked),
+                    "--corpus",
+                    str(ROOT / "examples/corpus/drivine"),
+                    "--out",
+                    str(root / "out2"),
+                ]
+            )
+            self.assertEqual(code, 1)
+
+    def test_discover_splits_test_and_training(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            out = Path(tmp) / "discoveries"
+            code = main(
+                [
+                    "discover",
+                    "--pack",
+                    str(ROOT / "packs/embabel"),
+                    "--source-root",
+                    str(ROOT / "examples/source/embabel"),
+                    "--train-root",
+                    str(ROOT / "examples/train/embabel"),
+                    "--graph-fixture",
+                    str(ROOT / "examples/fixtures/embabel-graph.json"),
+                    "--out",
+                    str(out),
+                ]
+            )
+            self.assertEqual(code, 0)
+            report = json.loads((out / "report.json").read_text(encoding="utf-8"))
+            self.assertEqual(report["graphify"], "fixture")
+            self.assertEqual([row["reason"] for row in report["test"]], ["source_only"])
+            self.assertEqual(report["test"][0]["cited_file"], "src/Greeter.java")
+            reasons = sorted(row["reason"] for row in report["training"])
+            self.assertEqual(reasons, ["cited_in_training", "content_overlap"])
+            self.assertIn("missing/NoSuch.java", report["patterns"][0]["dropped"])
+            test_dir = out / report["test"][0]["path"]
+            self.assertFalse((test_dir / "known_good").exists())
+            self.assertTrue((test_dir / "evidence" / "src" / "Greeter.java").is_file())
+            training_dir = out / "training"
+            code = main(
+                [
+                    "lora",
+                    "--pack",
+                    str(ROOT / "packs/embabel"),
+                    "--candidates",
+                    str(training_dir),
+                    "--holdout",
+                    str(ROOT / "examples/holdout"),
+                    "--out",
+                    str(Path(tmp) / "embabel.jsonl"),
+                    "--format",
+                    "both",
+                ]
+            )
+            self.assertEqual(code, 0)
+            rows = [
+                json.loads(line)
+                for line in (Path(tmp) / "embabel.jsonl").read_text(encoding="utf-8").splitlines()
+            ]
+            self.assertEqual(len(rows), 2)
+            self.assertEqual(set(rows[0]), {"id", "topic", "instruction", "response"})
+            messages = [
+                json.loads(line)
+                for line in (Path(tmp) / "embabel.messages.jsonl").read_text(encoding="utf-8").splitlines()
+            ]
+            self.assertEqual(messages[0]["messages"][0]["role"], "system")
+            code = main(
+                [
+                    "lora",
+                    "--pack",
+                    str(ROOT / "packs/embabel"),
+                    "--candidates",
+                    str(out / "test"),
+                    "--holdout",
+                    str(ROOT / "examples/holdout"),
+                    "--out",
+                    str(Path(tmp) / "blocked.jsonl"),
+                ]
+            )
+            self.assertEqual(code, 1)
+
+    def test_lora_instruct_matches_drivine_fields_and_skips_holdout(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            out = Path(tmp) / "person.jsonl"
+            code = main(
+                [
+                    "lora",
+                    "--pack",
+                    str(ROOT / "packs/drivine"),
+                    "--candidates",
+                    str(ROOT / "examples/training/drivine"),
+                    "--holdout",
+                    str(ROOT / "examples/holdout"),
+                    "--out",
+                    str(out),
+                    "--format",
+                    "instruct",
+                ]
+            )
+            self.assertEqual(code, 0)
+            row = json.loads(out.read_text(encoding="utf-8"))
+            self.assertEqual(set(row), {"id", "topic", "instruction", "response"})
+            self.assertIn("class Person", row["response"])
+            self.assertNotIn("class Person", row["instruction"])
+
+            holdout = Path(tmp) / "holdout.json"
+            holdout.write_text(
+                json.dumps({"prompt": row["instruction"]}) + "\n",
+                encoding="utf-8",
+            )
+            code = main(
+                [
+                    "lora",
+                    "--pack",
+                    str(ROOT / "packs/drivine"),
+                    "--candidates",
+                    str(ROOT / "examples/training/drivine"),
+                    "--holdout",
+                    str(holdout),
+                    "--out",
+                    str(Path(tmp) / "blocked.jsonl"),
+                    "--format",
+                    "instruct",
+                ]
+            )
+            self.assertEqual(code, 1)
+
+    def test_envelope_pack_and_sha256(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            pack_dir = root / "pack"
+            pack_dir.mkdir()
+            (pack_dir / "pack.json").write_text(
+                json.dumps(
+                    {
+                        "domain": "notes",
+                        "writer": "envelope",
+                        "oracles": [
+                            {"type": "command", "argv": ["python3", "check.py"], "include": ["check.py"]},
+                            {"type": "file_equals", "checks": "spec.checks"},
+                        ],
+                    }
+                ),
+                encoding="utf-8",
+            )
+            candidate = root / "candidate"
+            (candidate / "known_good").mkdir(parents=True)
+            (candidate / "known_bad").mkdir(parents=True)
+            (candidate / "known_good" / "answer.txt").write_text("ok\n", encoding="utf-8")
+            (candidate / "known_bad" / "answer.txt").write_text("no\n", encoding="utf-8")
+            (candidate / "check.py").write_text(
+                "import sys\nfrom pathlib import Path\n"
+                "sys.exit(0 if Path('answer.txt').read_text(encoding='utf-8') == 'ok\\n' else 1)\n",
+                encoding="utf-8",
+            )
+            (candidate / "candidate.json").write_text(
+                json.dumps(
+                    {
+                        "domain": "notes",
+                        "task_id": "note-1",
+                        "split": "test",
+                        "source_pin": "temp",
+                        "prompt": "Write the word ok and a newline.",
+                        "spec": {"checks": [{"type": "file_equals", "path": "answer.txt", "expected_content": "ok\n"}]},
+                    }
+                ),
+                encoding="utf-8",
+            )
+            (root / "corpus").mkdir()
+            (root / "corpus" / "other.txt").write_text("A note about something unrelated.\n", encoding="utf-8")
+            code = main(
+                [
+                    "admit",
+                    "--pack",
+                    str(pack_dir),
+                    "--candidate",
+                    str(candidate),
+                    "--corpus",
+                    str(root / "corpus"),
+                    "--out",
+                    str(root / "holdout"),
+                ]
+            )
+            self.assertEqual(code, 0, msg=(root / "records").as_posix())
+            written = json.loads((root / "holdout" / "note-1.json").read_text(encoding="utf-8"))
+            self.assertEqual(written["domain"], "notes")
+
+            sha_pack = root / "sha-pack"
+            sha_pack.mkdir()
+            (sha_pack / "pack.json").write_text(
+                json.dumps(
+                    {
+                        "domain": "notes",
+                        "writer": "envelope",
+                        "oracles": [{"type": "file_equals", "checks": "spec.checks"}],
+                    }
+                ),
+                encoding="utf-8",
+            )
+            sha_dir = root / "sha"
+            (sha_dir / "known").mkdir(parents=True)
+            (sha_dir / "known" / "answer.txt").write_bytes(b"foo")
+            digest = hashlib.sha256(b"foo").hexdigest()
+            (sha_dir / "candidate.json").write_text(
+                json.dumps(
+                    {
+                        "domain": "notes",
+                        "task_id": "sha-1",
+                        "prompt": "hash",
+                        "spec": {
+                            "checks": [
+                                {"type": "file_sha256", "path": "answer.txt", "expected_sha256": digest}
+                            ]
+                        },
+                    }
+                ),
+                encoding="utf-8",
+            )
+            pack = load_pack(sha_pack)
+            loaded = load_candidate(sha_dir)
+            outcome = run_oracles(pack, loaded, sha_dir / "known")
+            self.assertEqual(outcome.status, "pass", outcome.detail)
+
+    def test_graphify_commands_and_client_usage(self) -> None:
+        planned = commands("python", root=Path("/src"), question="actions", budget=20, depth=2)
+        self.assertEqual(planned[0][1:4], ["-m", "slm_test_gen.graphify_client", "index"])
+        self.assertIn("--code-only", commands("cli", root=Path("/src"), question="actions", budget=20, depth=2)[0])
+        env = os.environ.copy()
+        env["PYTHONPATH"] = str(ROOT / "src")
+        completed = subprocess.run(
+            [sys.executable, "-m", "slm_test_gen.graphify_client"],
+            cwd=ROOT,
+            env=env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(completed.returncode, 2)
+        self.assertNotIn("No module named 'graphify'", completed.stderr + completed.stdout)
+
+    def test_packs_list(self) -> None:
+        self.assertEqual(main(["packs", "--dir", str(ROOT / "packs")]), 0)
+
+    def _copy_candidate(self, source: Path, dest: Path) -> None:
+        import shutil
+
+        shutil.copytree(source, dest)
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -1,0 +1,198 @@
+"""Command line for admit, discover, and lora."""
+
+from __future__ import annotations
+
+import argparse
+import json
+import sys
+from pathlib import Path
+
+from slm_test_gen import __version__
+from slm_test_gen.corpus import load_corpus
+from slm_test_gen.discover import discover
+from slm_test_gen.gate import admit
+from slm_test_gen.graphify import FixtureGraphClient, SubprocessGraphClient
+from slm_test_gen.lora import export_lora
+from slm_test_gen.pack import iter_candidates, list_packs, load_candidate, load_pack
+from slm_test_gen.versions import GRAPHIFY_COMMIT, GRAPHIFY_PYTHON
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(prog="slm-test-gen")
+    parser.add_argument("--version", action="version", version=f"slm-test-gen {__version__}")
+    sub = parser.add_subparsers(dest="command", required=True)
+
+    admit_parser = sub.add_parser("admit", help="admit test candidates into a holdout directory")
+    _add_pack(admit_parser)
+    admit_parser.add_argument("--candidate", action="append", default=[], type=Path)
+    admit_parser.add_argument("--candidates", type=Path)
+    admit_parser.add_argument("--corpus", required=True, type=Path)
+    admit_parser.add_argument("--out", required=True, type=Path)
+    admit_parser.add_argument("--records", type=Path)
+    _add_threshold(admit_parser)
+    admit_parser.add_argument("--allow-empty-corpus", action="store_true")
+
+    discover_parser = sub.add_parser("discover", help="classify Graphify hits into test and training")
+    _add_pack(discover_parser)
+    discover_parser.add_argument("--source-root", required=True, type=Path)
+    discover_parser.add_argument("--train-root", required=True, type=Path)
+    discover_parser.add_argument("--out", required=True, type=Path)
+    discover_parser.add_argument("--graphify-client", choices=("cli", "python"), default="cli")
+    discover_parser.add_argument("--graphify", default="graphify")
+    discover_parser.add_argument("--graph-fixture", type=Path)
+    discover_parser.add_argument("--budget", type=int, default=2000)
+    discover_parser.add_argument("--depth", type=int, default=2)
+
+    lora_parser = sub.add_parser("lora", help="write LoRA rows from the training split")
+    _add_pack(lora_parser)
+    lora_parser.add_argument("--candidates", required=True, type=Path)
+    lora_parser.add_argument("--holdout", required=True, type=Path)
+    lora_parser.add_argument("--out", required=True, type=Path)
+    lora_parser.add_argument("--format", choices=("instruct", "messages", "both"), default="both")
+    _add_threshold(lora_parser)
+    lora_parser.add_argument("--allow-empty-holdout", action="store_true")
+
+    packs_parser = sub.add_parser("packs", help="list domain packs")
+    packs_parser.add_argument("--dir", type=Path, default=Path("packs"))
+
+    args = parser.parse_args(argv)
+    try:
+        if args.command == "admit":
+            return _admit(args)
+        if args.command == "discover":
+            return _discover(args)
+        if args.command == "lora":
+            return _lora(args)
+        return _packs(args)
+    except (OSError, ValueError, RuntimeError, json.JSONDecodeError) as exc:
+        print(f"slm-test-gen: {exc}", file=sys.stderr)
+        return 2
+
+
+def _add_pack(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument("--pack", required=True, type=Path)
+
+
+def _add_threshold(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument("--threshold", type=float, default=0.85)
+
+
+def _admit(args: argparse.Namespace) -> int:
+    _check_threshold(args.threshold)
+    pack = load_pack(args.pack)
+    directories = _candidate_dirs(args.candidate, args.candidates)
+    corpus = load_corpus(args.corpus)
+    admitted = 0
+    for directory in directories:
+        candidate = load_candidate(directory)
+        record = admit(
+            candidate,
+            pack,
+            corpus,
+            args.out,
+            threshold=args.threshold,
+            allow_empty_corpus=args.allow_empty_corpus,
+            records_dir=args.records,
+        )
+        if record.admitted:
+            admitted += 1
+            print(f"admitted {record.task_id} -> {record.output_path}")
+        else:
+            print(f"rejected {record.task_id}: {'; '.join(record.reasons)}")
+    print(f"{admitted}/{len(directories)} admitted")
+    return 0 if admitted == len(directories) else 1
+
+
+def _discover(args: argparse.Namespace) -> int:
+    if args.depth < 1 or args.depth > 6:
+        raise ValueError("--depth must be an integer from 1 to 6")
+    if args.budget < 1:
+        raise ValueError("--budget must be positive")
+    pack = load_pack(args.pack)
+    if args.graph_fixture:
+        payload = json.loads(args.graph_fixture.read_text(encoding="utf-8"))
+        client = FixtureGraphClient(args.source_root, args.train_root, payload)
+        label = "fixture"
+    else:
+        client = SubprocessGraphClient(args.graphify_client, args.graphify)
+        label = args.graphify_client
+    report = discover(
+        pack,
+        args.source_root,
+        args.train_root,
+        client,
+        args.out,
+        budget=args.budget,
+        depth=args.depth,
+        graphify_label=label,
+    )
+    print(
+        f"discover {pack.domain}: {len(report['test'])} test, {len(report['training'])} training"
+        f" -> {args.out / 'report.json'}"
+    )
+    return 0
+
+
+def _lora(args: argparse.Namespace) -> int:
+    _check_threshold(args.threshold)
+    if not args.candidates.exists():
+        raise ValueError(f"candidates path does not exist: {args.candidates}")
+    pack = load_pack(args.pack)
+    formats = ("instruct", "messages") if args.format == "both" else (args.format,)
+    report = export_lora(
+        pack,
+        args.candidates,
+        load_corpus(args.holdout),
+        args.out,
+        formats=formats,
+        threshold=args.threshold,
+        allow_empty_holdout=args.allow_empty_holdout,
+    )
+    for row in report["written"]:
+        print(f"lora {row['id']}")
+    for row in report["rejected"]:
+        print(f"rejected {row['task_id']}: {'; '.join(row['reasons'])}")
+    print(f"{len(report['written'])} written, {len(report['rejected'])} rejected")
+    for kind, path in report["outputs"].items():
+        print(f"{kind}: {path}")
+    if not report["written"] or report["rejected"]:
+        return 1
+    return 0
+
+
+def _packs(args: argparse.Namespace) -> int:
+    packs = list_packs(args.dir)
+    if not packs:
+        print(f"no packs in {args.dir}")
+        return 1
+    for pack in packs:
+        print(f"{pack.domain}\twriter={pack.writer}\tpatterns={len(pack.patterns)}")
+    print(f"graphify {GRAPHIFY_PYTHON} @ {GRAPHIFY_COMMIT}")
+    return 0
+
+
+def _candidate_dirs(single: list[Path], directory: Path | None) -> list[Path]:
+    found: list[Path] = []
+    for path in single:
+        found.extend(iter_candidates(path))
+    if directory is not None:
+        found.extend(iter_candidates(directory))
+    unique: list[Path] = []
+    seen: set[Path] = set()
+    for path in found:
+        resolved = path.resolve()
+        if resolved not in seen:
+            seen.add(resolved)
+            unique.append(resolved)
+    if not unique:
+        raise ValueError("no candidate.json found")
+    return unique
+
+
+def _check_threshold(threshold: float) -> None:
+    if not 0 < threshold <= 1:
+        raise ValueError("--threshold must be between 0 and 1")
+
+
+if __name__ == "__main__":
+    sys.exit(main())

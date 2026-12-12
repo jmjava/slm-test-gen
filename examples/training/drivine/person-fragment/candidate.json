@@ -1,0 +1,9 @@
+{
+  "domain": "drivine",
+  "task_id": "person-fragment",
+  "split": "training",
+  "source_pin": "slm-test-gen example training row",
+  "topic": "views",
+  "prompt": "Write a Python NodeFragment named Person with a string id field and a name field.",
+  "spec": {}
+}

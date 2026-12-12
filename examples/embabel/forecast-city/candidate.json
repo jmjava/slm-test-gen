@@ -1,0 +1,31 @@
+{
+  "domain": "embabel",
+  "task_id": "forecast-city",
+  "split": "test",
+  "source_pin": "slm-test-gen example; not an embabel-slm frozen task",
+  "topic": "actions",
+  "prompt": "Write an @EmbabelComponent with one @Action that accepts a city name and returns a Forecast domain type. Put the domain type and the component in separate Java files.",
+  "spec": {
+    "prompt_id": "embabel-forecast-city-v1",
+    "checks": {
+      "compile": false,
+      "test": false,
+      "reachability": false
+    },
+    "input_project": {},
+    "structure_checks": [
+      {
+        "kind": "regex",
+        "pattern": "@Action",
+        "message": "missing @Action"
+      },
+      {
+        "kind": "regex",
+        "pattern": "@EmbabelComponent",
+        "message": "missing component"
+      }
+    ],
+    "prose_checks": [],
+    "requires_extraction": true
+  }
+}
