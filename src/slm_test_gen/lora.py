@@ -9,6 +9,7 @@ from slm_test_gen.corpus import Document, duplicate_hits
 from slm_test_gen.gate import answer_leaks
 from slm_test_gen.oracles import run_oracles
 from slm_test_gen.pack import Candidate, Pack, iter_candidates, load_candidate
+from slm_test_gen.usage import weight_for
 
 
 def export_lora(
@@ -20,6 +21,8 @@ def export_lora(
     formats: tuple[str, ...],
     threshold: float,
     allow_empty_holdout: bool,
+    usage: dict | None = None,
+    max_repeat: int = 1,
 ) -> dict:
     written: list[dict] = []
     rejected: list[dict] = []
@@ -36,31 +39,42 @@ def export_lora(
         completion = _completion(candidate.root / "known_good")
         row_id = _unique_id(candidate.task_id, seen_ids)
         topic = candidate.topic or candidate.domain
+        weight, copies = _copies(candidate, usage, max_repeat)
         if "instruct" in formats:
-            instruct_rows.append(
-                {
-                    "id": row_id,
-                    "topic": topic,
-                    "instruction": candidate.prompt,
-                    "response": completion,
-                }
-            )
+            row = {
+                "id": row_id,
+                "topic": topic,
+                "instruction": candidate.prompt,
+                "response": completion,
+            }
+            if usage is not None:
+                row["weight"] = weight
+            instruct_rows.extend(dict(row) for _copy in range(copies))
         if "messages" in formats:
             messages = []
             if pack.lora_system:
                 messages.append({"role": "system", "content": pack.lora_system})
             messages.append({"role": "user", "content": candidate.prompt})
             messages.append({"role": "assistant", "content": completion})
-            message_rows.append(
-                {
-                    "id": row_id,
-                    "topic": topic,
-                    "domain": candidate.domain,
-                    "source_pin": candidate.source_pin,
-                    "messages": messages,
-                }
-            )
-        written.append({"id": row_id, "task_id": candidate.task_id, "source_pin": candidate.source_pin})
+            row = {
+                "id": row_id,
+                "topic": topic,
+                "domain": candidate.domain,
+                "source_pin": candidate.source_pin,
+                "messages": messages,
+            }
+            if usage is not None:
+                row["weight"] = weight
+            message_rows.extend(dict(row) for _copy in range(copies))
+        written.append(
+            {
+                "id": row_id,
+                "task_id": candidate.task_id,
+                "source_pin": candidate.source_pin,
+                "weight": weight,
+                "copies": copies,
+            }
+        )
 
     out_path.parent.mkdir(parents=True, exist_ok=True)
     outputs: dict[str, str] = {}
@@ -89,6 +103,18 @@ def export_lora(
     report_path.write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
     report["report"] = str(report_path)
     return report
+
+
+def _copies(candidate: Candidate, usage: dict | None, max_repeat: int) -> tuple[int, int]:
+    if usage is None:
+        return 1, 1
+    discovery = candidate.raw.get("discovery") if isinstance(candidate.raw, dict) else None
+    cited = ""
+    if isinstance(discovery, dict):
+        cited = str(discovery.get("cited_file") or "")
+    weight = weight_for(usage, cited)
+    copies = max(1, min(weight, max_repeat))
+    return weight, copies
 
 
 def _reasons(

@@ -19,6 +19,7 @@ from slm_test_gen.corpus import load_corpus, near_duplicate
 from slm_test_gen.graphify import commands
 from slm_test_gen.oracles import run_oracles
 from slm_test_gen.pack import load_candidate, load_pack
+from slm_test_gen.usage import weight_for
 
 
 class GeneratorTest(unittest.TestCase):
@@ -365,6 +366,137 @@ class GeneratorTest(unittest.TestCase):
 
     def test_packs_list(self) -> None:
         self.assertEqual(main(["packs", "--dir", str(ROOT / "packs")]), 0)
+
+    def test_analyze_summary_and_weighted_lora_are_domain_neutral(self) -> None:
+        graph = {
+            "nodes": [
+                {"id": "action", "label": "Action", "source_file": "src/Action.java"},
+                {"id": "save", "label": ".save()", "source_file": "src/Action.java"},
+                {"id": "run_b", "label": ".run()", "source_file": "b/Run.java"},
+                {"id": "run_c", "label": ".run()", "source_file": "c/Run.java"},
+                {"id": "helper", "label": "Helper", "source_file": "src/Helper.java"},
+                {"id": "other", "label": "Other", "source_file": "other/NotAction.java"},
+                {"id": "use", "label": ".use()", "source_file": "d/Use.java"},
+                {"id": "list", "label": "List", "external": True},
+            ],
+            "edges": [
+                {"source": "run_b", "target": "action", "relation": "calls", "source_file": "b/Run.java"},
+                {"source": "run_c", "target": "action", "relation": "calls", "source_file": "c/Run.java"},
+                {"source": "action", "target": "save", "relation": "method"},
+                {"source": "run_b", "target": "save", "relation": "calls", "source_file": "b/Run.java"},
+                {"source": "run_c", "target": "save", "relation": "calls", "source_file": "c/Run.java"},
+                {"source": "action", "target": "helper", "relation": "calls", "source_file": "src/Action.java"},
+                {"source": "run_b", "target": "list", "relation": "imports", "source_file": "b/Run.java"},
+                {"source": "other", "target": "helper", "relation": "calls", "source_file": "other/NotAction.java"},
+                {"source": "use", "target": "other", "relation": "calls", "source_file": "d/Use.java"},
+            ],
+        }
+        other = {
+            "nodes": [
+                {"id": "helper", "label": "Helper", "source_file": "src/Helper.java"},
+                {"id": "call", "label": ".call()", "source_file": "b/Run.java"},
+            ],
+            "edges": [
+                {"source": "call", "target": "helper", "relation": "calls", "source_file": "b/Run.java"},
+            ],
+        }
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            graph_path = root / "alpha" / "graphify-out" / "graph.json"
+            other_path = root / "beta" / "graphify-out" / "graph.json"
+            graph_path.parent.mkdir(parents=True)
+            other_path.parent.mkdir(parents=True)
+            graph_path.write_text(json.dumps(graph), encoding="utf-8")
+            other_path.write_text(json.dumps(other), encoding="utf-8")
+            report_path = root / "usage.json"
+            code = main(
+                [
+                    "analyze",
+                    "--graph",
+                    str(graph_path),
+                    "--graph",
+                    str(other_path),
+                    "--out",
+                    str(report_path),
+                    "--top",
+                    "50",
+                ]
+            )
+            self.assertEqual(code, 0)
+            report = json.loads(report_path.read_text(encoding="utf-8"))
+            by_label = {item["label"]: item for item in report["concepts"]}
+            self.assertEqual(by_label["Action"]["score"], 2)
+            self.assertEqual(by_label["Action"]["source"], "alpha")
+            helpers = sorted((item["source"], item["score"]) for item in report["concepts"] if item["label"] == "Helper")
+            self.assertEqual(helpers, [("alpha", 2), ("beta", 1)])
+            self.assertNotIn("List", by_label)
+            path_scores = {tuple(item["labels"]): item["score"] for item in report["paths"]}
+            self.assertEqual(path_scores[(".run()", "Action")], 2)
+            weights = {(item["source"], item["source_file"]): item["weight"] for item in report["weights"]}
+            self.assertEqual(weights[("alpha", "src/Action.java")], 2)
+            self.assertEqual(weights[("alpha", "src/Helper.java")], 2)
+            self.assertEqual(weights[("beta", "src/Helper.java")], 1)
+            self.assertEqual(weights[("alpha", "other/NotAction.java")], 1)
+            self.assertEqual(weight_for(report, "alpha/src/Helper.java"), 2)
+            self.assertEqual(weight_for(report, "beta/src/Helper.java"), 1)
+            self.assertEqual(weight_for(report, "Action.java"), 2)
+            self.assertEqual(weight_for(report, "NotAction.java"), 1)
+            summary = (root / "usage.md").read_text(encoding="utf-8")
+            self.assertIn("| Weight | Source | File | Concept |", summary)
+            self.assertIn("| 2 | `alpha` | `src/Action.java` |", summary)
+            self.assertIn("| 1 | `beta` | `src/Helper.java` |", summary)
+            self.assertNotIn("List", summary)
+
+            candidate = root / "rows" / "person-fragment"
+            self._copy_candidate(ROOT / "examples/training/drivine/person-fragment", candidate)
+            raw = json.loads((candidate / "candidate.json").read_text(encoding="utf-8"))
+            raw["discovery"] = {"cited_file": "src/Action.java"}
+            (candidate / "candidate.json").write_text(json.dumps(raw), encoding="utf-8")
+            weighted = root / "weighted.jsonl"
+            code = main(
+                [
+                    "lora",
+                    "--pack",
+                    str(ROOT / "packs/drivine"),
+                    "--candidates",
+                    str(candidate),
+                    "--holdout",
+                    str(ROOT / "examples/holdout"),
+                    "--out",
+                    str(weighted),
+                    "--format",
+                    "instruct",
+                    "--usage",
+                    str(report_path),
+                    "--max-repeat",
+                    "2",
+                ]
+            )
+            self.assertEqual(code, 0)
+            rows = [json.loads(line) for line in weighted.read_text(encoding="utf-8").splitlines()]
+            self.assertEqual(len(rows), 2)
+            self.assertTrue(all(row["weight"] == 2 for row in rows))
+            self.assertTrue(all(set(row) == {"id", "topic", "instruction", "response", "weight"} for row in rows))
+
+            plain = root / "plain.jsonl"
+            code = main(
+                [
+                    "lora",
+                    "--pack",
+                    str(ROOT / "packs/drivine"),
+                    "--candidates",
+                    str(candidate),
+                    "--holdout",
+                    str(ROOT / "examples/holdout"),
+                    "--out",
+                    str(plain),
+                    "--format",
+                    "instruct",
+                ]
+            )
+            self.assertEqual(code, 0)
+            plain_row = json.loads(plain.read_text(encoding="utf-8"))
+            self.assertEqual(set(plain_row), {"id", "topic", "instruction", "response"})
 
     def _copy_candidate(self, source: Path, dest: Path) -> None:
         import shutil

@@ -14,6 +14,7 @@ from slm_test_gen.gate import admit
 from slm_test_gen.graphify import FixtureGraphClient, SubprocessGraphClient
 from slm_test_gen.lora import export_lora
 from slm_test_gen.pack import iter_candidates, list_packs, load_candidate, load_pack
+from slm_test_gen.usage import analyze_graphs, load_graph, render_summary
 from slm_test_gen.versions import GRAPHIFY_COMMIT, GRAPHIFY_PYTHON
 
 
@@ -51,6 +52,15 @@ def main(argv: list[str] | None = None) -> int:
     lora_parser.add_argument("--format", choices=("instruct", "messages", "both"), default="both")
     _add_threshold(lora_parser)
     lora_parser.add_argument("--allow-empty-holdout", action="store_true")
+    lora_parser.add_argument("--usage", type=Path, help="usage report from analyze; weights training rows by source and file")
+    lora_parser.add_argument("--max-repeat", type=int, default=8, help="cap on repeated weighted rows (default 8)")
+
+    analyze_parser = sub.add_parser("analyze", help="join one graph per source into one domain report")
+    analyze_parser.add_argument("--graph", action="append", required=True, type=Path, help="graph.json for one source; repeat for every source in the domain")
+    analyze_parser.add_argument("--out", required=True, type=Path)
+    analyze_parser.add_argument("--summary", type=Path, help="markdown summary; defaults to the JSON sibling")
+    analyze_parser.add_argument("--hops", type=int, default=2, help="call-path length, 1 to 3 (default 2)")
+    analyze_parser.add_argument("--top", type=int, default=50, help="concepts and paths kept in the summary (default 50); weights stay complete")
 
     packs_parser = sub.add_parser("packs", help="list domain packs")
     packs_parser.add_argument("--dir", type=Path, default=Path("packs"))
@@ -63,6 +73,8 @@ def main(argv: list[str] | None = None) -> int:
             return _discover(args)
         if args.command == "lora":
             return _lora(args)
+        if args.command == "analyze":
+            return _analyze(args)
         return _packs(args)
     except (OSError, ValueError, RuntimeError, json.JSONDecodeError) as exc:
         print(f"slm-test-gen: {exc}", file=sys.stderr)
@@ -139,6 +151,15 @@ def _lora(args: argparse.Namespace) -> int:
         raise ValueError(f"candidates path does not exist: {args.candidates}")
     pack = load_pack(args.pack)
     formats = ("instruct", "messages") if args.format == "both" else (args.format,)
+    usage = None
+    max_repeat = 1
+    if args.usage is not None:
+        if args.max_repeat < 1:
+            raise ValueError("--max-repeat must be positive")
+        usage = json.loads(args.usage.read_text(encoding="utf-8"))
+        if not isinstance(usage, dict):
+            raise ValueError(f"{args.usage} is not a usage report")
+        max_repeat = args.max_repeat
     report = export_lora(
         pack,
         args.candidates,
@@ -147,6 +168,8 @@ def _lora(args: argparse.Namespace) -> int:
         formats=formats,
         threshold=args.threshold,
         allow_empty_holdout=args.allow_empty_holdout,
+        usage=usage,
+        max_repeat=max_repeat,
     )
     for row in report["written"]:
         print(f"lora {row['id']}")
@@ -157,6 +180,20 @@ def _lora(args: argparse.Namespace) -> int:
         print(f"{kind}: {path}")
     if not report["written"] or report["rejected"]:
         return 1
+    return 0
+
+
+def _analyze(args: argparse.Namespace) -> int:
+    graphs = [(str(path), load_graph(path)) for path in args.graph]
+    report = analyze_graphs(graphs, hops=args.hops, top=args.top)
+    args.out.parent.mkdir(parents=True, exist_ok=True)
+    args.out.write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
+    summary_path = args.summary or args.out.with_suffix(".md")
+    summary = render_summary(report)
+    summary_path.write_text(summary, encoding="utf-8")
+    print(f"concepts {len(report['concepts'])}, paths {len(report['paths'])}, weights {len(report['weights'])}")
+    print(f"report: {args.out}")
+    print(f"summary: {summary_path}")
     return 0
 
 

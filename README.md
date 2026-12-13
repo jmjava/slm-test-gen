@@ -49,6 +49,23 @@ PYTHONPATH=src python3 -m slm_test_gen lora \
 
 `discover` without `--graph-fixture` runs Graphify. `--graphify-client cli` calls the `graphify` executable (`extract --code-only`, then `query`). `--graphify-client python` runs `python -m slm_test_gen.graphify_client`, pinned to `graphifyy==0.9.129` (Graphify-Labs/graphify `464e551a0dea57f821965c5b2085ab0aa99dfc53`). Install that package before using the Python client. The fixture flag replays a citation list and does not import Graphify.
 
+## Usage engine
+
+The contract is [docs/usage.md](docs/usage.md). One domain is many sources, and each source is one `graph.json`. `analyze` joins those graphs into one report. It does not call Graphify and it does not read a pack. Embabel and Drivine are two runs.
+
+A concept's score is how many distinct project files call it, including calls to its methods. External nodes are dropped. A call path's score is how many distinct project files start that path. Paths with the same labels are joined across the sources in that run. Definitions stay in their source. The weight table names the source, so the same relative path in two sources stays two rows.
+
+```bash
+PYTHONPATH=src python3 -m slm_test_gen analyze \
+  --graph graphify-out/repo-a/graphify-out/graph.json \
+  --graph graphify-out/repo-b/graphify-out/graph.json \
+  --out usage/domain.json
+```
+
+That writes `usage/domain.json` and `usage/domain.md`. Freeze the markdown before the train/test split.
+
+`lora --usage usage/domain.json` sets `weight` from `discovery.cited_file` and repeats the row that many times, capped by `--max-repeat` (default 8). A citation of `repo-a/src/Action.java` selects that source. A bare relative path uses the higher weight when more than one source has the file. Without `--usage`, instruct rows stay `id`, `topic`, `instruction`, and `response`. A file that is not in the report weighs 1.
+
 LoRA `--format instruct` writes `id`, `topic`, `instruction`, and `response`, the same fields as `drivine-slm/data/drivine_instruct.jsonl`. `--format messages` writes a chat `messages` array for TRL, Unsloth, or Axolotl. `--format both` writes both files. The pack's `lora.system` is included only on the messages rows.
 
 Point `slm-inference-lab` at the admitted directory with `--tasks`. Embabel specs are `{task_id}.json`. Drivine specs are `{task_id}/task.json` plus the fixture and oracle script from the candidate. Known answers stay in the candidate folder.
