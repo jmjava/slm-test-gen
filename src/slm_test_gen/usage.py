@@ -4,8 +4,10 @@ One invocation is one domain. Pass every source graph for that domain and no
 graphs from another domain. Each graph.json is one source. Files stay tied to
 that source, so the same relative path in two sources is two files. External
 nodes, such as JDK imports, are dropped. A concept's score is the number of
-distinct project files that call it or call one of its methods. A path's score
-is the number of distinct project files that start that call path.
+distinct project files that call it from outside its package. Same-package
+calls are framework-internal. implements and inherits are extension, not usage.
+A path's score is the number of distinct project files that start that call
+path by leaving their own package.
 """
 
 from __future__ import annotations
@@ -13,6 +15,9 @@ from __future__ import annotations
 import json
 from collections import defaultdict
 from pathlib import Path
+
+# One outside caller is a single use. Repeated use starts at the second file.
+REPEATED_USE = 2
 
 
 def load_graph(path: Path) -> dict:
@@ -28,23 +33,35 @@ def analyze_graphs(
     graphs: list[tuple[str, dict]],
     *,
     hops: int = 2,
-    top: int = 50,
+    top: int | None = None,
+    sources: Path | None = None,
 ) -> dict:
     if hops < 1 or hops > 3:
         raise ValueError("--hops must be an integer from 1 to 3")
-    if top < 1:
+    if top is not None and top < 1:
         raise ValueError("--top must be positive")
     if not graphs:
         raise ValueError("at least one graph is required")
-    nodes, call_edges, method_edges = _merge(graphs)
+    nodes, call_edges, method_edges, extend_edges = _merge(graphs)
     used_by: dict[str, set[str]] = defaultdict(set)
+    internal_by: dict[str, set[str]] = defaultdict(set)
+    extended_by: dict[str, set[str]] = defaultdict(set)
     outgoing: dict[str, list[tuple[str, str]]] = defaultdict(list)
     for source, target, file in call_edges:
-        if file:
-            used_by[target].add(file)
         outgoing[source].append((target, file))
+        if not file or target not in nodes:
+            continue
+        home = _qualify(nodes[target]["source"], nodes[target]["source_file"])
+        if _package(file) == _package(home):
+            internal_by[target].add(file)
+        else:
+            used_by[target].add(file)
     for owner, method in method_edges:
         used_by[owner] |= used_by[method]
+        internal_by[owner] |= internal_by[method]
+    for _source, target, file in extend_edges:
+        if file:
+            extended_by[target].add(file)
 
     concepts = []
     for node_id, files in used_by.items():
@@ -60,20 +77,28 @@ def analyze_graphs(
                 "source_file": node["source_file"],
                 "source_location": node["source_location"],
                 "score": len(files),
+                "internal": len(internal_by.get(node_id) or ()),
+                "extended": len(extended_by.get(node_id) or ()),
                 "used_by": sorted(files),
             }
         )
+    concepts = [concept for concept in concepts if concept["score"] >= REPEATED_USE]
     concepts.sort(key=lambda item: (-item["score"], item["label"], item["source"], item["source_file"], item["id"]))
-    paths = _paths(nodes, outgoing, hops)
+    if sources is not None:
+        from slm_test_gen.syntax import parses_on_its_own
+
+        concepts = [concept for concept in concepts if parses_on_its_own(sources, concept)]
+    paths = [path for path in _paths(nodes, outgoing, hops) if path["score"] >= REPEATED_USE]
     paths.sort(key=lambda item: (-item["score"], item["labels"], item["ids"]))
     weights = _file_weights(concepts)
     return {
         "graphs": [name for name, _graph in graphs],
-        "score": "distinct project source files that call this concept, including calls to its methods",
-        "path_score": "distinct project source files that start this call path",
+        "score": "distinct project files that call this concept from outside its package, kept when at least two files do so; same-package calls and implements or inherits do not count",
+        "path_score": "distinct project files that start this call path from outside the callee's package, kept when at least two files do so",
         "weight": "highest concept score defined in the file; training repeats a row this many times, capped by --max-repeat",
-        "concepts": concepts[:top],
-        "paths": paths[:top],
+        "repeated_use": REPEATED_USE,
+        "concepts": concepts if top is None else concepts[:top],
+        "paths": paths if top is None else paths[:top],
         "weights": weights,
     }
 
@@ -87,7 +112,13 @@ def render_summary(report: dict) -> str:
         "",
         "One report is one domain. Each graph is one source.",
         "Concept scores stay with the definition in that source.",
+        "A score counts callers outside the concept's package. Those are the files that interface with it.",
+        "A concept is ranked when at least two of those files call it. One caller is a single use.",
+        "The report keeps every concept that meets that bar. The count comes from the graphs.",
+        "A call from the same package is internal framework code and stays out of the score.",
+        "implements and inherits are extension. They stay out of the score.",
         "Call paths that share the same labels are joined across the sources in this report.",
+        "A path counts a starting file only when its first hop leaves that file's package.",
         "Training weight for a file is the highest score of a concept defined in that source and file.",
         "A row is repeated `weight` times, capped by `--max-repeat`. A file with no scored concept weighs 1.",
         "",
@@ -101,14 +132,16 @@ def render_summary(report: dict) -> str:
             "",
             "## Concepts",
             "",
-            "| Score | Concept | Source | Defined in | Used by |",
-            "| --- | --- | --- | --- | --- |",
+            "| Score | Internal | Extended | Concept | Source | Defined in | Used by |",
+            "| --- | --- | --- | --- | --- | --- | --- |",
         ]
     )
     for concept in report.get("concepts") or []:
         lines.append(
-            "| {score} | {label} | `{source}` | `{source_file}` | {used} |".format(
+            "| {score} | {internal} | {extended} | {label} | `{source}` | `{source_file}` | {used} |".format(
                 score=concept["score"],
+                internal=concept.get("internal") or 0,
+                extended=concept.get("extended") or 0,
                 label=_cell(str(concept["label"])),
                 source=concept.get("source") or "",
                 source_file=concept["source_file"] or "",
@@ -197,10 +230,25 @@ def weight_for(report: dict, cited_file: str) -> int:
     return best or 1
 
 
-def _merge(graphs: list[tuple[str, dict]]) -> tuple[dict[str, dict], list[tuple[str, str, str]], list[tuple[str, str]]]:
+_EXTENDS = frozenset({"implements", "inherits"})
+_SOURCE_ROOTS = (
+    "src/main/java/",
+    "src/main/kotlin/",
+    "src/main/scala/",
+    "src/main/python/",
+    "src/test/java/",
+    "src/test/kotlin/",
+    "src/main/",
+    "src/test/",
+    "src/",
+)
+
+
+def _merge(graphs: list[tuple[str, dict]]) -> tuple[dict[str, dict], list[tuple[str, str, str]], list[tuple[str, str]], list[tuple[str, str, str]]]:
     nodes: dict[str, dict] = {}
     call_edges: list[tuple[str, str, str]] = []
     method_edges: list[tuple[str, str]] = []
+    extend_edges: list[tuple[str, str, str]] = []
     names = _source_names([name for name, _graph in graphs])
     for index, (name, graph) in enumerate(graphs):
         origin = names[index]
@@ -229,12 +277,15 @@ def _merge(graphs: list[tuple[str, dict]]) -> tuple[dict[str, dict], list[tuple[
             if not source or not target or source == target:
                 continue
             relation = str(edge.get("relation") or "")
+            relative = _norm(str(edge.get("source_file") or "")) or nodes[source]["source_file"]
+            qualified = _qualify(origin, relative)
             if relation == "calls":
-                relative = _norm(str(edge.get("source_file") or "")) or nodes[source]["source_file"]
-                call_edges.append((source, target, _qualify(origin, relative)))
+                call_edges.append((source, target, qualified))
             elif relation == "method":
                 method_edges.append((source, target))
-    return nodes, call_edges, method_edges
+            elif relation in _EXTENDS:
+                extend_edges.append((source, target, qualified))
+    return nodes, call_edges, method_edges, extend_edges
 
 
 def _paths(nodes: dict[str, dict], outgoing: dict[str, list[tuple[str, str]]], hops: int) -> list[dict]:
@@ -250,7 +301,9 @@ def _paths(nodes: dict[str, dict], outgoing: dict[str, list[tuple[str, str]]], h
         for callee, file in outgoing.get(node_id, []):
             if callee in seen:
                 continue
-            start = first_file or file
+            start = first_file
+            if not start and file and _crosses(file, nodes.get(callee)):
+                start = file
             key = labels + (label(callee),)
             ident = ids + (callee,)
             if start:
@@ -321,6 +374,32 @@ def _source_name(graph_path: str) -> str:
     return label.replace("\\", "/").replace("/", "-")
 
 
+def _package(qualified: str) -> tuple[str, str]:
+    """Source plus the directory that holds the file, after a conventional source root."""
+    qualified = _norm(qualified)
+    source, separator, relative = qualified.partition("/")
+    if not separator:
+        relative = source
+        source = ""
+    for root in _SOURCE_ROOTS:
+        if relative.startswith(root):
+            relative = relative[len(root):]
+            break
+    parent = Path(relative).parent.as_posix()
+    if parent == ".":
+        parent = ""
+    return source, parent
+
+
+def _crosses(caller: str, callee: dict | None) -> bool:
+    if not callee:
+        return False
+    home = _qualify(str(callee.get("source") or ""), str(callee.get("source_file") or ""))
+    if not home:
+        return False
+    return _package(caller) != _package(home)
+
+
 def _qualify(source: str, relative: str) -> str:
     relative = _norm(relative)
     if not relative:
@@ -331,6 +410,89 @@ def _qualify(source: str, relative: str) -> str:
     if relative == source or relative.startswith(prefix):
         return relative
     return prefix + relative
+
+
+def plan_cases(concepts: list[dict], *, cases: int, concept_count: int | None = None) -> dict:
+    """Split a case budget across the top concepts by usage score.
+
+    A concept used by more project files receives more examples. One concept
+    may receive 75 and another 110. The example counts sum to ``cases``.
+    Examples are the files that use the concept. A concept with fewer call
+    sites than its quota keeps every call site it has.
+    """
+    if cases < 1:
+        raise ValueError("--cases must be positive")
+    if concept_count is not None and concept_count < 1:
+        raise ValueError("--concepts must be positive")
+    chosen = [concept for concept in concepts if isinstance(concept, dict)]
+    if concept_count is not None:
+        chosen = chosen[:concept_count]
+    if not chosen:
+        raise ValueError("usage report has no concepts")
+    scores = [max(0, int(concept.get("score") or 0)) for concept in chosen]
+    quotas = _quotas(scores, cases)
+    rows = []
+    assigned_total = 0
+    for concept, score, quota in zip(chosen, scores, quotas):
+        files = [str(item) for item in concept.get("used_by") or []]
+        taken = files[:quota]
+        rows.append(
+            {
+                "label": concept.get("label"),
+                "source": concept.get("source"),
+                "source_file": concept.get("source_file"),
+                "score": score,
+                "examples": quota,
+                "available": len(files),
+                "assigned": len(taken),
+                "files": taken,
+            }
+        )
+        assigned_total += len(taken)
+    return {
+        "cases": cases,
+        "concepts": len(chosen),
+        "weight": "usage score; a higher score receives more of the case budget",
+        "assigned": assigned_total,
+        "rows": rows,
+    }
+
+
+def _quotas(scores: list[int], cases: int) -> list[int]:
+    total = sum(scores)
+    if total <= 0:
+        raise ValueError("concepts have no usage score")
+    quotas = [(cases * score) // total for score in scores]
+    remainders = [(cases * score) % total for score in scores]
+    leftover = cases - sum(quotas)
+    order = sorted(range(len(scores)), key=lambda index: (-remainders[index], -scores[index], index))
+    for index in order[:leftover]:
+        quotas[index] += 1
+    return quotas
+
+
+def render_case_plan(plan: dict) -> str:
+    """Markdown breakdown of examples per concept."""
+    lines = [
+        "# Test case plan",
+        "",
+        f"{plan['cases']} test cases across {plan['concepts']} concepts.",
+        "Each concept's examples follow its usage score.",
+        f"{plan['assigned']} examples name a file that uses the concept.",
+    ]
+    lines.extend(
+        [
+            "",
+            "| Examples | Available | Assigned | Concept | Source |",
+            "| --- | --- | --- | --- | --- |",
+        ]
+    )
+    for row in plan["rows"]:
+        lines.append(
+            f"| {row['examples']} | {row['available']} | {row['assigned']} | {_cell(str(row['label']))} | `{row['source']}` |"
+        )
+    lines.append("")
+    return "\n".join(lines)
 
 
 def _external(node: dict) -> bool:

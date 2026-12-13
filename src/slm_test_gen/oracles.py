@@ -84,7 +84,8 @@ def _files(oracle: dict, candidate: Candidate, answer_dir: Path) -> OracleOutcom
         kind = check.get("type")
         if kind == "file_equals":
             actual = target.read_text(encoding="utf-8", errors="replace")
-            if actual != check.get("expected_content"):
+            expected = check.get("expected_content")
+            if not isinstance(expected, str) or not same_text(actual, expected):
                 return OracleOutcome("fail", f"{rel} does not equal expected_content")
         elif kind == "file_sha256":
             digest = hashlib.sha256(target.read_bytes()).hexdigest()
@@ -93,6 +94,22 @@ def _files(oracle: dict, candidate: Candidate, answer_dir: Path) -> OracleOutcom
         else:
             return OracleOutcome("error", f"unknown file check {kind}")
     return OracleOutcome("pass", "file checks matched")
+
+
+def same_text(actual: str, expected: str) -> bool:
+    """True when the texts differ only by formatting.
+
+    Newlines, indentation, blank lines, and trailing spaces are formatting.
+    A changed token is a different answer. Both sides are normalized, so a
+    raw literal and a stripped return can still match.
+    """
+    return _formatted(actual) == _formatted(expected)
+
+
+def _formatted(text: str) -> str:
+    text = text.replace("\r\n", "\n").replace("\r", "\n")
+    lines = [line.strip() for line in text.split("\n")]
+    return "\n".join(line for line in lines if line)
 
 
 def _command(oracle: dict, candidate: Candidate, answer_dir: Path) -> OracleOutcome:

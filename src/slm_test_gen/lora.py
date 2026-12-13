@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 from pathlib import Path
 
+from slm_test_gen.clones import files_too_close
 from slm_test_gen.corpus import Document, duplicate_hits
 from slm_test_gen.gate import answer_leaks
 from slm_test_gen.oracles import run_oracles
@@ -23,6 +24,7 @@ def export_lora(
     allow_empty_holdout: bool,
     usage: dict | None = None,
     max_repeat: int = 1,
+    exam_texts: list[tuple[str, str]] | None = None,
 ) -> dict:
     written: list[dict] = []
     rejected: list[dict] = []
@@ -32,7 +34,14 @@ def export_lora(
 
     for directory in iter_candidates(candidates_dir):
         candidate = load_candidate(directory)
-        reasons = _reasons(pack, candidate, holdout, threshold, allow_empty_holdout)
+        reasons = _reasons(
+            pack,
+            candidate,
+            holdout,
+            threshold,
+            allow_empty_holdout,
+            exam_texts or [],
+        )
         if reasons:
             rejected.append({"task_id": candidate.task_id, "reasons": reasons})
             continue
@@ -123,6 +132,7 @@ def _reasons(
     holdout: list[Document],
     threshold: float,
     allow_empty_holdout: bool,
+    exam_texts: list[tuple[str, str]] | None = None,
 ) -> list[str]:
     reasons: list[str] = []
     if candidate.domain != pack.domain:
@@ -135,6 +145,12 @@ def _reasons(
     if hits:
         reasons.append("near-duplicate of a holdout prompt")
     good = candidate.root / "known_good"
+    for path in sorted(item for item in good.rglob("*") if item.is_file()) if good.is_dir() else []:
+        body = path.read_text(encoding="utf-8", errors="replace")
+        for name, exam in exam_texts or []:
+            if files_too_close(body, exam, suffix=path.suffix.lower()):
+                reasons.append(f"near-copy of an exam file {name}")
+                break
     if not good.is_dir() or not any(path.is_file() for path in good.rglob("*")):
         reasons.append("known_good has no files")
         return reasons

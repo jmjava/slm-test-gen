@@ -51,9 +51,9 @@ PYTHONPATH=src python3 -m slm_test_gen lora \
 
 ## Usage engine
 
-The contract is [docs/usage.md](docs/usage.md). One domain is many sources, and each source is one `graph.json`. `analyze` joins those graphs into one report. It does not call Graphify and it does not read a pack. Embabel and Drivine are two runs.
+The evaluation design is [docs/design.md](docs/design.md). The sources it follows are [docs/references.md](docs/references.md). The ranking contract is [docs/usage.md](docs/usage.md). [How items are chosen and ranked](docs/usage.md#how-items-are-chosen-and-ranked) is the selection procedure. One domain is many sources, and each source is one `graph.json`. `analyze` joins those graphs into one report. It does not call Graphify and it does not read a pack. Embabel and Drivine are two runs.
 
-A concept's score is how many distinct project files call it, including calls to its methods. External nodes are dropped. A call path's score is how many distinct project files start that path. Paths with the same labels are joined across the sources in that run. Definitions stay in their source. The weight table names the source, so the same relative path in two sources stays two rows.
+A concept's score is how many distinct project files call it from outside its package, including calls to its methods. Same-package calls are internal framework code. `implements` and `inherits` are extension and do not raise the score. External nodes are dropped. A call path's score is how many distinct project files start that path by leaving their package. Paths with the same labels are joined across the sources in that run. Definitions stay in their source. The weight table names the source, so the same relative path in two sources stays two rows.
 
 ```bash
 PYTHONPATH=src python3 -m slm_test_gen analyze \
@@ -64,7 +64,11 @@ PYTHONPATH=src python3 -m slm_test_gen analyze \
 
 That writes `usage/domain.json` and `usage/domain.md`. Freeze the markdown before the train/test split.
 
+`split --usage usage/domain.json --out split/manifest.json --sources /path/to/checkouts --tasks split/tasks` holds out one caller of each concept, keeps at least one in training, and writes the freeze manifest plus exam candidates. `lora --exam-manifest split/manifest.json --sources /path/to/checkouts` rejects a training file that is a near-copy of an exam file.
+
 `lora --usage usage/domain.json` sets `weight` from `discovery.cited_file` and repeats the row that many times, capped by `--max-repeat` (default 8). A citation of `repo-a/src/Action.java` selects that source. A bare relative path uses the higher weight when more than one source has the file. Without `--usage`, instruct rows stay `id`, `topic`, `instruction`, and `response`. A file that is not in the report weighs 1.
+
+A concept is ranked when at least two files outside its package call it. The report keeps every such concept, so the count comes from the graphs. `cases --cases 5000` splits that budget across those concepts in proportion to their scores. One concept may receive 75 examples and another 110. The contract is in [docs/usage.md](docs/usage.md).
 
 LoRA `--format instruct` writes `id`, `topic`, `instruction`, and `response`, the same fields as `drivine-slm/data/drivine_instruct.jsonl`. `--format messages` writes a chat `messages` array for TRL, Unsloth, or Axolotl. `--format both` writes both files. The pack's `lora.system` is included only on the messages rows.
 

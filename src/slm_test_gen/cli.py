@@ -14,7 +14,8 @@ from slm_test_gen.gate import admit
 from slm_test_gen.graphify import FixtureGraphClient, SubprocessGraphClient
 from slm_test_gen.lora import export_lora
 from slm_test_gen.pack import iter_candidates, list_packs, load_candidate, load_pack
-from slm_test_gen.usage import analyze_graphs, load_graph, render_summary
+from slm_test_gen.split import build_manifest, exam_texts, render_manifest, write_exam_tasks
+from slm_test_gen.usage import analyze_graphs, load_graph, plan_cases, render_case_plan, render_summary
 from slm_test_gen.versions import GRAPHIFY_COMMIT, GRAPHIFY_PYTHON
 
 
@@ -54,13 +55,30 @@ def main(argv: list[str] | None = None) -> int:
     lora_parser.add_argument("--allow-empty-holdout", action="store_true")
     lora_parser.add_argument("--usage", type=Path, help="usage report from analyze; weights training rows by source and file")
     lora_parser.add_argument("--max-repeat", type=int, default=8, help="cap on repeated weighted rows (default 8)")
+    lora_parser.add_argument("--exam-manifest", type=Path, help="frozen split; reject training files that near-copy an exam file")
+    lora_parser.add_argument("--sources", type=Path, help="checkout root used to read exam files named by the manifest")
 
     analyze_parser = sub.add_parser("analyze", help="join one graph per source into one domain report")
     analyze_parser.add_argument("--graph", action="append", required=True, type=Path, help="graph.json for one source; repeat for every source in the domain")
     analyze_parser.add_argument("--out", required=True, type=Path)
     analyze_parser.add_argument("--summary", type=Path, help="markdown summary; defaults to the JSON sibling")
     analyze_parser.add_argument("--hops", type=int, default=2, help="call-path length, 1 to 3 (default 2)")
-    analyze_parser.add_argument("--top", type=int, default=50, help="concepts and paths kept in the summary (default 50); weights stay complete")
+    analyze_parser.add_argument("--top", type=int, help="optional limit on the ranked concepts and paths; omit to keep every item with repeated use")
+    analyze_parser.add_argument("--sources", type=Path, help="checkout root; drop a concept whose declaration does not parse on its own")
+
+    split_parser = sub.add_parser("split", help="hold out one example of each concept and keep another for training")
+    split_parser.add_argument("--usage", required=True, type=Path)
+    split_parser.add_argument("--out", required=True, type=Path)
+    split_parser.add_argument("--sources", type=Path, help="checkout root; drop concepts that do not parse, and read exam files")
+    split_parser.add_argument("--tasks", type=Path, help="directory for exam candidates")
+    split_parser.add_argument("--domain", default="domain")
+    split_parser.add_argument("--max-repeat", type=int, default=8)
+
+    cases_parser = sub.add_parser("cases", help="split a test-case budget across concepts")
+    cases_parser.add_argument("--usage", required=True, type=Path, help="usage report from analyze")
+    cases_parser.add_argument("--out", required=True, type=Path)
+    cases_parser.add_argument("--cases", required=True, type=int, help="number of test cases to allocate")
+    cases_parser.add_argument("--concepts", type=int, help="optional limit on how many ranked concepts share the cases; omit to use every concept in the usage report")
 
     packs_parser = sub.add_parser("packs", help="list domain packs")
     packs_parser.add_argument("--dir", type=Path, default=Path("packs"))
@@ -75,6 +93,10 @@ def main(argv: list[str] | None = None) -> int:
             return _lora(args)
         if args.command == "analyze":
             return _analyze(args)
+        if args.command == "cases":
+            return _cases(args)
+        if args.command == "split":
+            return _split(args)
         return _packs(args)
     except (OSError, ValueError, RuntimeError, json.JSONDecodeError) as exc:
         print(f"slm-test-gen: {exc}", file=sys.stderr)
@@ -160,6 +182,14 @@ def _lora(args: argparse.Namespace) -> int:
         if not isinstance(usage, dict):
             raise ValueError(f"{args.usage} is not a usage report")
         max_repeat = args.max_repeat
+    exams = []
+    if args.exam_manifest is not None:
+        if args.sources is None:
+            raise ValueError("--exam-manifest requires --sources")
+        manifest = json.loads(args.exam_manifest.read_text(encoding="utf-8"))
+        if not isinstance(manifest, dict):
+            raise ValueError(f"{args.exam_manifest} is not a split manifest")
+        exams = exam_texts(manifest, args.sources)
     report = export_lora(
         pack,
         args.candidates,
@@ -170,6 +200,7 @@ def _lora(args: argparse.Namespace) -> int:
         allow_empty_holdout=args.allow_empty_holdout,
         usage=usage,
         max_repeat=max_repeat,
+        exam_texts=exams,
     )
     for row in report["written"]:
         print(f"lora {row['id']}")
@@ -185,7 +216,7 @@ def _lora(args: argparse.Namespace) -> int:
 
 def _analyze(args: argparse.Namespace) -> int:
     graphs = [(str(path), load_graph(path)) for path in args.graph]
-    report = analyze_graphs(graphs, hops=args.hops, top=args.top)
+    report = analyze_graphs(graphs, hops=args.hops, top=args.top, sources=args.sources)
     args.out.parent.mkdir(parents=True, exist_ok=True)
     args.out.write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
     summary_path = args.summary or args.out.with_suffix(".md")
@@ -193,6 +224,53 @@ def _analyze(args: argparse.Namespace) -> int:
     summary_path.write_text(summary, encoding="utf-8")
     print(f"concepts {len(report['concepts'])}, paths {len(report['paths'])}, weights {len(report['weights'])}")
     print(f"report: {args.out}")
+    print(f"summary: {summary_path}")
+    return 0
+
+
+def _split(args: argparse.Namespace) -> int:
+    report = json.loads(args.usage.read_text(encoding="utf-8"))
+    if not isinstance(report, dict):
+        raise ValueError(f"{args.usage} is not a usage report")
+    if args.max_repeat < 1:
+        raise ValueError("--max-repeat must be positive")
+    manifest = build_manifest(
+        report.get("concepts") or [],
+        sources=args.sources,
+        max_repeat=args.max_repeat,
+    )
+    args.out.parent.mkdir(parents=True, exist_ok=True)
+    args.out.write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
+    summary = args.out.with_suffix(".md")
+    summary.write_text(render_manifest(manifest), encoding="utf-8")
+    if args.tasks is not None:
+        if args.sources is None:
+            raise ValueError("--tasks requires --sources")
+        written = write_exam_tasks(manifest, args.sources, args.tasks, domain=args.domain)
+        print(f"tasks {len(written)}")
+    print(
+        f"exam {manifest['distinct_exam_files']}, "
+        f"train {manifest['distinct_train_files']}, "
+        f"rows {manifest['repeated_rows']}"
+    )
+    print(f"manifest: {args.out}")
+    return 0
+
+
+def _cases(args: argparse.Namespace) -> int:
+    report = json.loads(args.usage.read_text(encoding="utf-8"))
+    if not isinstance(report, dict):
+        raise ValueError(f"{args.usage} is not a usage report")
+    plan = plan_cases(report.get("concepts") or [], cases=args.cases, concept_count=args.concepts)
+    args.out.parent.mkdir(parents=True, exist_ok=True)
+    args.out.write_text(json.dumps(plan, indent=2) + "\n", encoding="utf-8")
+    summary_path = args.out.with_suffix(".md")
+    summary_path.write_text(render_case_plan(plan), encoding="utf-8")
+    print(
+        f"{plan['concepts']} concepts, {plan['cases']} requested by weight, "
+        f"{plan['assigned']} assigned"
+    )
+    print(f"plan: {args.out}")
     print(f"summary: {summary_path}")
     return 0
 

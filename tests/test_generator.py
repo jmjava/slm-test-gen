@@ -17,9 +17,9 @@ sys.path.insert(0, str(ROOT / "src"))
 from slm_test_gen.cli import main
 from slm_test_gen.corpus import load_corpus, near_duplicate
 from slm_test_gen.graphify import commands
-from slm_test_gen.oracles import run_oracles
+from slm_test_gen.oracles import run_oracles, same_text
 from slm_test_gen.pack import load_candidate, load_pack
-from slm_test_gen.usage import weight_for
+from slm_test_gen.usage import analyze_graphs, plan_cases, weight_for
 
 
 class GeneratorTest(unittest.TestCase):
@@ -418,8 +418,6 @@ class GeneratorTest(unittest.TestCase):
                     str(other_path),
                     "--out",
                     str(report_path),
-                    "--top",
-                    "50",
                 ]
             )
             self.assertEqual(code, 0)
@@ -427,24 +425,24 @@ class GeneratorTest(unittest.TestCase):
             by_label = {item["label"]: item for item in report["concepts"]}
             self.assertEqual(by_label["Action"]["score"], 2)
             self.assertEqual(by_label["Action"]["source"], "alpha")
-            helpers = sorted((item["source"], item["score"]) for item in report["concepts"] if item["label"] == "Helper")
-            self.assertEqual(helpers, [("alpha", 2), ("beta", 1)])
+            self.assertNotIn("Helper", by_label)
             self.assertNotIn("List", by_label)
+            self.assertGreaterEqual(min(item["score"] for item in report["concepts"]), 2)
             path_scores = {tuple(item["labels"]): item["score"] for item in report["paths"]}
             self.assertEqual(path_scores[(".run()", "Action")], 2)
             weights = {(item["source"], item["source_file"]): item["weight"] for item in report["weights"]}
             self.assertEqual(weights[("alpha", "src/Action.java")], 2)
-            self.assertEqual(weights[("alpha", "src/Helper.java")], 2)
-            self.assertEqual(weights[("beta", "src/Helper.java")], 1)
-            self.assertEqual(weights[("alpha", "other/NotAction.java")], 1)
-            self.assertEqual(weight_for(report, "alpha/src/Helper.java"), 2)
+            self.assertNotIn(("alpha", "src/Helper.java"), weights)
+            self.assertNotIn(("beta", "src/Helper.java"), weights)
+            self.assertNotIn(("alpha", "other/NotAction.java"), weights)
+            self.assertEqual(weight_for(report, "alpha/src/Helper.java"), 1)
             self.assertEqual(weight_for(report, "beta/src/Helper.java"), 1)
             self.assertEqual(weight_for(report, "Action.java"), 2)
             self.assertEqual(weight_for(report, "NotAction.java"), 1)
             summary = (root / "usage.md").read_text(encoding="utf-8")
             self.assertIn("| Weight | Source | File | Concept |", summary)
             self.assertIn("| 2 | `alpha` | `src/Action.java` |", summary)
-            self.assertIn("| 1 | `beta` | `src/Helper.java` |", summary)
+            self.assertNotIn("| Helper |", summary)
             self.assertNotIn("List", summary)
 
             candidate = root / "rows" / "person-fragment"
@@ -497,6 +495,100 @@ class GeneratorTest(unittest.TestCase):
             self.assertEqual(code, 0)
             plain_row = json.loads(plain.read_text(encoding="utf-8"))
             self.assertEqual(set(plain_row), {"id", "topic", "instruction", "response"})
+
+    def test_practitioner_calls_outrank_internal_code_and_extension(self) -> None:
+        graph = {
+            "nodes": [
+                {"id": "api", "label": "Client", "source_file": "src/main/java/com/example/Client.java"},
+                {"id": "hidden", "label": "Engine", "source_file": "src/main/java/com/example/Engine.java"},
+                {"id": "base", "label": "Plugin", "source_file": "src/main/java/com/example/spi/Plugin.java"},
+                {"id": "app", "label": "Main", "source_file": "src/main/java/com/example/app/Main.java"},
+                {"id": "demo", "label": "Demo", "source_file": "src/main/java/com/example/app/Demo.java"},
+                {"id": "impl", "label": "PluginImpl", "source_file": "src/main/java/com/example/app/PluginImpl.java"},
+                {"id": "sibling", "label": "Sibling", "source_file": "src/main/java/com/example/Sibling.java"},
+            ],
+            "edges": [
+                {"source": "app", "target": "api", "relation": "calls", "source_file": "src/main/java/com/example/app/Main.java"},
+                {"source": "demo", "target": "api", "relation": "calls", "source_file": "src/main/java/com/example/app/Demo.java"},
+                {"source": "sibling", "target": "hidden", "relation": "calls", "source_file": "src/main/java/com/example/Sibling.java"},
+                {"source": "impl", "target": "base", "relation": "implements", "source_file": "src/main/java/com/example/app/PluginImpl.java"},
+                {"source": "impl", "target": "base", "relation": "inherits", "source_file": "src/main/java/com/example/app/PluginImpl.java"},
+            ],
+        }
+        report = analyze_graphs([("graphify-out/example/graphify-out/graph.json", graph)])
+        by_label = {item["label"]: item for item in report["concepts"]}
+        self.assertEqual(by_label["Client"]["score"], 2)
+        self.assertEqual(by_label["Client"]["internal"], 0)
+        self.assertNotIn("Engine", by_label)
+        self.assertNotIn("Plugin", by_label)
+        self.assertEqual(len(report["concepts"]), 1)
+        self.assertIn("at least two", report["score"])
+
+    def test_file_equals_ignores_formatting(self) -> None:
+        indented = "\n    MATCH (n)\n    RETURN n\n"
+        flat = "MATCH (n)\nRETURN n\n"
+        wrong = "MATCH (n)\nRETURN m\n"
+        self.assertTrue(same_text(indented, flat))
+        self.assertFalse(same_text(flat, wrong))
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            pack_dir = root / "pack"
+            pack_dir.mkdir()
+            (pack_dir / "pack.json").write_text(
+                json.dumps(
+                    {
+                        "domain": "notes",
+                        "writer": "envelope",
+                        "oracles": [{"type": "file_equals", "checks": "spec.checks"}],
+                    }
+                ),
+                encoding="utf-8",
+            )
+            candidate = root / "candidate"
+            (candidate / "known_good").mkdir(parents=True)
+            (candidate / "known_good" / "answer.txt").write_text(flat, encoding="utf-8")
+            (candidate / "candidate.json").write_text(
+                json.dumps(
+                    {
+                        "domain": "notes",
+                        "task_id": "fmt-1",
+                        "split": "test",
+                        "prompt": "Return the match.",
+                        "spec": {
+                            "checks": [
+                                {"type": "file_equals", "path": "answer.txt", "expected_content": indented}
+                            ]
+                        },
+                    }
+                ),
+                encoding="utf-8",
+            )
+            outcome = run_oracles(load_pack(pack_dir), load_candidate(candidate), candidate / "known_good")
+            self.assertEqual(outcome.status, "pass", outcome.detail)
+            (candidate / "known_good" / "answer.txt").write_text(wrong, encoding="utf-8")
+            missed = run_oracles(load_pack(pack_dir), load_candidate(candidate), candidate / "known_good")
+            self.assertEqual(missed.status, "fail")
+
+    def test_cases_follow_concept_weight(self) -> None:
+        concepts = [
+            {"label": "Alpha", "source": "repo", "source_file": "a.java", "score": 9, "used_by": ["a.java", "b.java"]},
+            {"label": "Beta", "source": "repo", "source_file": "b.java", "score": 4, "used_by": [f"f{i}.java" for i in range(5)]},
+            {"label": "Gamma", "source": "repo", "source_file": "c.java", "score": 1, "used_by": ["only.java"]},
+        ]
+        plan = plan_cases(concepts, cases=10)
+        self.assertEqual([row["examples"] for row in plan["rows"]], [6, 3, 1])
+        self.assertEqual(sum(row["examples"] for row in plan["rows"]), 10)
+        self.assertGreater(plan["rows"][0]["examples"], plan["rows"][1]["examples"])
+        self.assertEqual(plan["rows"][0]["assigned"], 2)
+        self.assertEqual(plan["rows"][1]["assigned"], 3)
+        weighted = plan_cases(
+            [
+                {"label": "A", "source": "repo", "source_file": "a.java", "score": 75, "used_by": []},
+                {"label": "B", "source": "repo", "source_file": "b.java", "score": 110, "used_by": []},
+            ],
+            cases=185,
+        )
+        self.assertEqual([row["examples"] for row in weighted["rows"]], [75, 110])
 
     def _copy_candidate(self, source: Path, dest: Path) -> None:
         import shutil

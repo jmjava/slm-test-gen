@@ -28,15 +28,28 @@ Repeat `--graph` once for every source. The command writes `usage/domain.json` a
 
 The source name is the directory above `graphify-out` when the file is `graphify-out/graph.json`. In the layout above, the sources are `repo-a` and `repo-b`. Any other `graph.json` takes the name of its parent directory. If two graphs would share a name, the later ones are numbered `name-2`, `name-3`.
 
-## What is scored
+## How items are chosen and ranked
 
-A node marked `external: true` or `type: external` is dropped. A JDK import cannot outrank project code.
+The report is a ranking of practitioner usage. It answers which concepts outside code calls, not which helpers the framework calls inside its own package, and not which types exist so that other code can extend them. One run is one domain. Concepts from two domains are never placed on the same list.
 
-A concept's score is the number of distinct project files with an incoming `calls` edge. A call to a method counts for that method and for the type that owns it. Ownership is a `method` edge from the type to the method. `contains` and `imports` do not count. The definition file counts only when some project file, including that file, calls the concept.
+Selection, in order:
 
-A call path is the sequence of labels along `calls` edges. `--hops` is the path length, from 1 to 3, default 2. A path's score is the number of distinct project files that start it. Paths that share the same labels are joined across every source in the run. Definitions stay in their own source.
+1. Drop a node marked `external: true` or `type: external`. A JDK import cannot outrank project code.
+2. Keep `calls` edges. A call to a method counts for that method and for the type that owns it. Ownership is a `method` edge from the type to the method.
+3. Ignore `contains`, `imports`, `references`, and every other relation. `implements` and `inherits` are extension. They are stored as `extended` and do not raise the score.
+4. A caller counts only when it sits outside the concept's package. The package is the file's directory after a conventional source root (`src/main/java/`, `src/main/kotlin/`, `src/main/scala/`, `src/main/python/`, `src/test/java/`, `src/test/kotlin/`, `src/main/`, `src/test/`, `src/`). Two files in that directory are the same package. A call from another source is always outside the package. A same-package call is internal framework code. It is stored as `internal` and does not raise the score.
+5. Drop a concept that no outside file calls. A type that is only implemented, inherited, or called from its own package is not ranked.
+6. When `--sources` is set, drop a concept whose declaration does not reparse as its own AST. A class, interface, or function that parses stays. A YAML key, a missing file, and a slice that is not a declaration go away. Omit `--sources` only when the graphs have no files on disk.
 
-Caller files in the report are written `source/relative-path`, so the source stays visible.
+Rank is the number of distinct outside caller files. A concept is kept when that number is at least two. One caller is a single use, not repeated use. The same bar applies to a call path: it is kept when at least two files start it. Ties break by label, then source, then definition path, then node id. The report contains every concept and path that clears that bar. The count is whatever the graphs produced. There is no preset count. `--top`, when passed, limits the written tables; the weight table still covers every ranked concept.
+
+A call path is the sequence of labels along `calls` edges. `--hops` is the length, from 1 to 3, default 2. A path is kept when its first hop leaves the caller's package. Later hops may stay inside the framework. The path score is the number of distinct project files that start it. Paths that share the same labels are joined across the sources in the run. Ties break by the label sequence, then by node id. Definitions stay in their own source.
+
+Caller files are written `source/relative-path`, so the source stays visible. The definition file is evidence of where the concept lives. The callers are the usage.
+
+Training weight for a file is the highest score of a concept defined in that source and file. A file that defines no ranked concept weighs 1. The same relative path in two sources stays two rows.
+
+`cases` takes every ranked concept in that order. That set is the concepts the report kept, each of them already used from at least two outside files. `--cases` is the budget. Each concept's example count is its share of that budget by score, using the largest remainder, so the counts add up to `--cases`. One concept may receive 75 examples and another 110. Equal scores are the only case where every concept receives the same count. `--concepts`, when passed, limits how many of the ranked concepts share the budget. An example is one outside caller file. When a concept has fewer callers than its quota, the plan keeps every caller it has and records both the quota and the number assigned. It does not invent callers.
 
 ## The document
 
@@ -44,20 +57,20 @@ Caller files in the report are written `source/relative-path`, so the source sta
 
 Graphs lists every `graph.json` that was joined.
 
-Concepts, capped by `--top` (default 50):
+Concepts. Every concept with repeated use:
 
-| Score | Concept | Source | Defined in | Used by |
-| --- | --- | --- | --- | --- |
-| 12 | Action | `repo-a` | `src/Action.java` | 4 files: `repo-a/b/Run.java`, ... |
+| Score | Internal | Extended | Concept | Source | Defined in | Used by |
+| --- | --- | --- | --- | --- | --- | --- |
+| 12 | 4 | 0 | Action | `repo-a` | `src/Action.java` | 4 files: `repo-a/b/Run.java`, ... |
 
-Training weights, one row per source and file. This table is not capped by `--top`. The weight is the highest concept score defined in that source and file. The same relative path in two sources stays two rows.
+Training weights, one row per source and file that defines a ranked concept. The weight is the highest concept score defined in that source and file. The same relative path in two sources stays two rows.
 
 | Weight | Source | File | Concept |
 | --- | --- | --- | --- |
 | 12 | `repo-a` | `src/Action.java` | Action |
 | 3 | `repo-b` | `src/Action.java` | Action |
 
-Common paths, capped by `--top`:
+Common paths. Every path with repeated use:
 
 | Score | Path | Started by |
 | --- | --- | --- |
@@ -87,3 +100,18 @@ The cited file is `discovery.cited_file` on the candidate. The lookup is:
 `weight` is written on the row. The row is repeated `weight` times, and `--max-repeat` caps the copies (default 8). The recorded weight stays the full score when the copies are capped.
 
 Without `--usage`, instruct rows stay `id`, `topic`, `instruction`, and `response`. `--max-repeat` applies only when `--usage` is set.
+
+## Test cases
+
+`--cases` is the number of test cases. The concepts are the ranked concepts in the usage report. The share follows the usage score, so one concept may receive 75 examples and another 110. The example counts add up to `--cases`. Equal scores are the case where every concept receives the same count.
+
+An example is a file that uses the concept. The quota is the target. A concept used by fewer files than its quota keeps the files it has.
+
+```bash
+PYTHONPATH=src python3 -m slm_test_gen cases \
+  --usage usage/domain.json \
+  --cases 5000 \
+  --out cases/domain.json
+```
+
+That writes `cases/domain.json` and `cases/domain.md`. One usage report is one domain, so Embabel and Drivine each get their own `--cases` run.
