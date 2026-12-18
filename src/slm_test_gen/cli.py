@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import json
 import sys
+from collections.abc import Callable
 from pathlib import Path
 
 from slm_test_gen import __version__
@@ -14,7 +15,8 @@ from slm_test_gen.gate import admit
 from slm_test_gen.graphify import FixtureGraphClient, SubprocessGraphClient
 from slm_test_gen.lora import export_lora
 from slm_test_gen.pack import iter_candidates, list_packs, load_candidate, load_pack
-from slm_test_gen.split import build_manifest, exam_texts, render_manifest, write_exam_tasks
+from slm_test_gen.split import build_manifest, exam_texts, render_manifest, write_exam_tasks, write_training_tasks
+from slm_test_gen.upstream_behavior import project_check
 from slm_test_gen.usage import analyze_graphs, load_graph, plan_cases, render_case_plan, render_summary
 from slm_test_gen.versions import GRAPHIFY_COMMIT, GRAPHIFY_PYTHON
 
@@ -54,7 +56,7 @@ def main(argv: list[str] | None = None) -> int:
     _add_threshold(lora_parser)
     lora_parser.add_argument("--allow-empty-holdout", action="store_true")
     lora_parser.add_argument("--usage", type=Path, help="usage report from analyze; weights training rows by source and file")
-    lora_parser.add_argument("--max-repeat", type=int, default=8, help="cap on repeated weighted rows (default 8)")
+    lora_parser.add_argument("--max-repeat", type=int, default=8, help="accepted for older commands; a training row is written once")
     lora_parser.add_argument("--exam-manifest", type=Path, help="frozen split; reject training files that near-copy an exam file")
     lora_parser.add_argument("--sources", type=Path, help="checkout root used to read exam files named by the manifest")
 
@@ -70,7 +72,9 @@ def main(argv: list[str] | None = None) -> int:
     split_parser.add_argument("--usage", required=True, type=Path)
     split_parser.add_argument("--out", required=True, type=Path)
     split_parser.add_argument("--sources", type=Path, help="checkout root; drop concepts that do not parse, and read exam files")
+    split_parser.add_argument("--corpus", type=Path, help="pretraining corpus directory recorded on the manifest")
     split_parser.add_argument("--tasks", type=Path, help="directory for exam candidates")
+    split_parser.add_argument("--train-tasks", type=Path, help="directory for training candidates; requires --sources")
     split_parser.add_argument("--domain", default="domain")
     split_parser.add_argument("--max-repeat", type=int, default=8)
 
@@ -228,30 +232,53 @@ def _analyze(args: argparse.Namespace) -> int:
     return 0
 
 
-def _split(args: argparse.Namespace) -> int:
+def _split(
+    args: argparse.Namespace,
+    *,
+    project_check: Callable[[dict, str], dict | None] = project_check,
+) -> int:
     report = json.loads(args.usage.read_text(encoding="utf-8"))
     if not isinstance(report, dict):
         raise ValueError(f"{args.usage} is not a usage report")
     if args.max_repeat < 1:
         raise ValueError("--max-repeat must be positive")
+    if args.tasks is not None and args.sources is None:
+        raise ValueError("--tasks requires --sources")
+    if args.train_tasks is not None and args.sources is None:
+        raise ValueError("--train-tasks requires --sources")
     manifest = build_manifest(
         report.get("concepts") or [],
         sources=args.sources,
         max_repeat=args.max_repeat,
+        corpus=args.corpus,
     )
+    if args.train_tasks is not None:
+        trained = write_training_tasks(
+            manifest,
+            args.sources,
+            args.train_tasks,
+            domain=args.domain,
+            project_check=project_check,
+        )
+        print(f"train-tasks {len(trained)}")
+    if args.tasks is not None:
+        written = write_exam_tasks(
+            manifest,
+            args.sources,
+            args.tasks,
+            domain=args.domain,
+            train_tasks=args.train_tasks,
+            project_check=project_check,
+        )
+        print(f"tasks {len(written)}")
     args.out.parent.mkdir(parents=True, exist_ok=True)
     args.out.write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
     summary = args.out.with_suffix(".md")
     summary.write_text(render_manifest(manifest), encoding="utf-8")
-    if args.tasks is not None:
-        if args.sources is None:
-            raise ValueError("--tasks requires --sources")
-        written = write_exam_tasks(manifest, args.sources, args.tasks, domain=args.domain)
-        print(f"tasks {len(written)}")
     print(
         f"exam {manifest['distinct_exam_files']}, "
         f"train {manifest['distinct_train_files']}, "
-        f"rows {manifest['repeated_rows']}"
+        f"weights {len(manifest['usage_weights'])}"
     )
     print(f"manifest: {args.out}")
     return 0

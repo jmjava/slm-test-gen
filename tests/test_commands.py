@@ -75,6 +75,10 @@ class CommandTest(unittest.TestCase):
                 main(["split", "--usage", str(usage), "--out", str(root / "split.json"), "--tasks", str(root / "tasks")]),
                 2,
             )
+            self.assertEqual(
+                main(["split", "--usage", str(usage), "--out", str(root / "split.json"), "--train-tasks", str(root / "train")]),
+                2,
+            )
             usage.write_text("[]\n", encoding="utf-8")
             self.assertEqual(main(["split", "--usage", str(usage), "--out", str(root / "split.json")]), 2)
             self.assertEqual(main(["admit", "--pack", pack, "--corpus", str(root / "c"), "--out", str(root / "o"), "--allow-empty-corpus"]), 2)
@@ -108,8 +112,26 @@ class CommandTest(unittest.TestCase):
             caller_b = root / "alpha" / "src" / "B.java"
             java.parent.mkdir(parents=True)
             java.write_text(JAVA, encoding="utf-8")
-            caller_a.write_text("public class A { void go() { return; } }\n", encoding="utf-8")
-            caller_b.write_text("public class B { void go() { return; } }\n", encoding="utf-8")
+            caller_a.write_text(
+                "public class A {\n"
+                "    public void go() {\n"
+                "        Client made = new Client();\n"
+                "        made.run();\n"
+                "    }\n"
+                "}\n",
+                encoding="utf-8",
+            )
+            caller_b.write_text(
+                "public class B {\n"
+                "    public int go(Client client) {\n"
+                "        int marker = 17;\n"
+                "        String note = \"training-caller-marker\";\n"
+                "        client.run();\n"
+                "        return marker;\n"
+                "    }\n"
+                "}\n",
+                encoding="utf-8",
+            )
             usage = root / "usage.json"
             usage.write_text(
                 json.dumps(
@@ -172,7 +194,13 @@ class CommandTest(unittest.TestCase):
             pack = root / "pack"
             pack.mkdir()
             (pack / "pack.json").write_text(
-                json.dumps({"domain": "notes", "writer": "envelope", "oracles": []}),
+                json.dumps(
+                    {
+                        "domain": "notes",
+                        "writer": "envelope",
+                        "oracles": [{"type": "command", "argv_field": "spec.oracle_argv"}],
+                    }
+                ),
                 encoding="utf-8",
             )
             row = root / "rows" / "fresh"
@@ -186,6 +214,13 @@ class CommandTest(unittest.TestCase):
                         "split": "training",
                         "source_pin": "temp",
                         "prompt": "Show a caller of Fresh.",
+                        "spec": {
+                            "oracle_argv": [
+                                sys.executable,
+                                "-c",
+                                "import pathlib,sys; sys.exit(0 if pathlib.Path('answer.java').read_text().strip() else 1)",
+                            ]
+                        },
                     }
                 ),
                 encoding="utf-8",
@@ -218,6 +253,8 @@ class CommandTest(unittest.TestCase):
             )
             self.assertEqual(code, 0)
             self.assertIn("fresh", (root / "rows.jsonl").read_text(encoding="utf-8"))
+            listed = json.loads((root / "rows.written.json").read_text(encoding="utf-8"))
+            self.assertEqual(listed["messages"][0]["id"], "fresh")
 
     def test_admit_reads_a_candidates_directory(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -359,7 +396,17 @@ class CommandTest(unittest.TestCase):
         once = next(row for row in plan["concepts"] if row["label"] == "Once")
         self.assertFalse(once["on_exam"])
 
-        self.assertTrue(render_manifest({"distinct_exam_files": 1, "distinct_train_files": 1, "repeated_rows": 2, "concepts": [light]}).startswith("# Frozen split"))
+        rendered = render_manifest(
+            {
+                "distinct_exam_files": 1,
+                "distinct_train_files": 1,
+                "usage_weights": {"a/A.java": 2},
+                "concepts": [light],
+            }
+        )
+        self.assertTrue(rendered.startswith("# Frozen split"))
+        self.assertIn("Usage weight is recorded for each training file.", rendered)
+        self.assertIn("| a/A.java | 2 |", rendered)
         self.assertEqual(break_token("123 456"), "123 456\nbroken\n")
         with patch("slm_test_gen.split.same_text", return_value=True):
             self.assertTrue(break_token("Alpha").endswith("\nbroken\n"))
@@ -375,12 +422,14 @@ class CommandTest(unittest.TestCase):
             body = root / "alpha" / "Client.txt"
             body.parent.mkdir()
             body.write_text("Client\n", encoding="utf-8")
-            with self.assertRaises(ValueError):
+            self.assertEqual(
                 write_exam_tasks(
                     {"concepts": [{"label": "Client", "exam_files": ["alpha/Client.txt"], "train_files": ["alpha/Other.txt"]}]},
                     root,
                     root / "tasks",
-                )
+                ),
+                [],
+            )
             texts = exam_texts({"exam_files": ["alpha/Client.txt", "alpha/Missing.txt"]}, root)
             self.assertEqual(texts, [("alpha/Client.txt", "Client\n")])
             self.assertEqual(training_too_close("Client\n", texts), "alpha/Client.txt")

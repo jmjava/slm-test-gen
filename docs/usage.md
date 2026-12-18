@@ -1,6 +1,6 @@
 # Usage engine
 
-`analyze` turns one graph per source into one domain report. The report scores the concepts and call paths the project code actually uses, and it assigns a training weight to each file. `lora --usage` repeats training rows by that weight.
+`analyze` turns one graph per source into one domain report. The report scores the concepts and call paths the project code actually uses, and it assigns a training weight to each file. `lora --usage` records that weight on the row and writes the row once.
 
 The command does not call Graphify and it does not read a pack. Embabel and Drivine are two runs. Pass every source graph for one domain, and no graph from another domain.
 
@@ -35,9 +35,9 @@ The report is a ranking of practitioner usage. It answers which concepts outside
 Selection, in order:
 
 1. Drop a node marked `external: true` or `type: external`. A JDK import cannot outrank project code.
-2. Keep `calls` edges. A call to a method counts for that method and for the type that owns it. Ownership is a `method` edge from the type to the method.
+2. A call counts when its confidence is `EXTRACTED`, or when the edge stores no confidence. When confidence is set to another value, including `INFERRED`, that call is skipped. A call to a method counts for that method and for the type that owns it. Ownership is a `method` edge from the type to the method.
 3. Ignore `contains`, `imports`, `references`, and every other relation. `implements` and `inherits` are extension. They are stored as `extended` and do not raise the score.
-4. A caller counts only when it sits outside the concept's package. The package is the file's directory after a conventional source root (`src/main/java/`, `src/main/kotlin/`, `src/main/scala/`, `src/main/python/`, `src/test/java/`, `src/test/kotlin/`, `src/main/`, `src/test/`, `src/`). Two files in that directory are the same package. A call from another source is always outside the package. A same-package call is internal framework code. It is stored as `internal` and does not raise the score.
+4. A caller counts only when it sits outside the concept's package and it is not a test file. The package is the file's directory after the longest conventional source root (`src/main/java/`, `src/main/kotlin/`, `src/main/scala/`, `src/main/python/`, `src/test/java/`, `src/test/kotlin/`, `src/main/`, `src/test/`, `src/`). That root is stripped at the leftmost match, including when a module directory sits in front of it, so `module/src/main/kotlin/com/example` and `module/src/test/kotlin/com/example` are the same package. A module named like the repository is prefixed: `dice/src/...` is stored as `dice/dice/src/...`. An already-qualified path, such as `dice/dice/src/...`, is not prefixed again. Two files in the resulting directory are the same package. A call from another source is always outside the package. A same-package call is internal framework code. It is stored as `internal` and does not raise the score. Test files do not count. Directory markers, compared case-folded, are `src/test/`, `src/commonTest/`, `src/androidTest/`, `src/jvmTest/`, `src/jsTest/`, `src/iosTest/`, and `tests/`. Filenames `*Test.java`, `*Test.kt`, `*Test.kts`, `*Tests.java`, and `*Tests.kt` use the original case. Also `*.spec.ts`, `*.test.ts`, `*.spec.tsx`, `*.test.tsx`, `*.spec.js`, `*.test.js`, `test_*.py`, and `*_test.py`.
 5. Drop a concept that no outside file calls. A type that is only implemented, inherited, or called from its own package is not ranked.
 6. When `--sources` is set, drop a concept whose declaration does not reparse as its own AST. A class, interface, or function that parses stays. A YAML key, a missing file, and a slice that is not a declaration go away. Omit `--sources` only when the graphs have no files on disk.
 
@@ -97,7 +97,7 @@ The cited file is `discovery.cited_file` on the candidate. The lookup is:
 - `src/Action.java`, when it occurs in more than one source, uses the higher weight. Name the source when the row must stay with one repository.
 - A file that is not in the report weighs 1.
 
-`weight` is written on the row. The row is repeated `weight` times, and `--max-repeat` caps the copies (default 8). The recorded weight stays the full score when the copies are capped.
+`weight` is written on the row. The row is written once. `--max-repeat` is accepted so older commands still run, and it does not add copies.
 
 Without `--usage`, instruct rows stay `id`, `topic`, `instruction`, and `response`. `--max-repeat` applies only when `--usage` is set.
 

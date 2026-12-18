@@ -4,13 +4,29 @@ from __future__ import annotations
 
 import hashlib
 import json
+import shutil
+import tempfile
 from dataclasses import dataclass
 from pathlib import Path
 
 from slm_test_gen.corpus import Document, duplicate_hits
 from slm_test_gen.oracles import run_oracles
 from slm_test_gen.pack import Candidate, Pack
+from slm_test_gen.syntax import _CLASS_NODES, _SCOPE_NODES, _bare_label, _parser
 from slm_test_gen.writers import write_holdout
+
+# A local rename must stay an identifier. These spellings are not locals.
+_KEYWORDS = frozenset({
+    "abstract", "assert", "boolean", "break", "byte", "case", "catch", "char",
+    "class", "const", "continue", "default", "do", "double", "else", "enum",
+    "extends", "false", "final", "finally", "float", "for", "goto", "if",
+    "implements", "import", "instanceof", "int", "interface", "long", "native",
+    "new", "null", "package", "permits", "private", "protected", "public",
+    "record", "return", "sealed", "short", "static", "strictfp", "super",
+    "switch", "synchronized", "this", "throw", "throws", "transient", "true",
+    "try", "var", "void", "volatile", "when", "while", "yield",
+})
+_LOCAL_DECLS = {"formal_parameter", "spread_parameter", "catch_formal_parameter"}
 
 
 @dataclass(frozen=True)
@@ -60,6 +76,10 @@ def admit(
         good_status = good.status
         if good.status != "pass":
             reasons.append(f"known_good {good.status}: {good.detail}")
+        else:
+            renamed = _renamed_local_reason(pack, candidate, good_dir)
+            if renamed:
+                reasons.append(renamed)
     else:
         reasons.append("known_good has no files")
     if _files(bad_dir):
@@ -144,6 +164,161 @@ def _expected_contents(spec: dict) -> list[str]:
 
 def _files(directory: Path) -> bool:
     return directory.is_dir() and any(path.is_file() for path in directory.rglob("*"))
+
+
+def _renamed_local_reason(pack: Pack, candidate: Candidate, good_dir: Path) -> str | None:
+    """Reject when a local rename fails the same oracle. None when no local can be renamed."""
+    rewritten = _rewrite_known_good(candidate, good_dir)
+    if rewritten is None:
+        return None
+    try:
+        outcome = run_oracles(pack, candidate, rewritten)
+    finally:
+        shutil.rmtree(rewritten, ignore_errors=True)
+    if outcome.status != "pass":
+        return f"renamed local failed: {outcome.detail}"
+    return None
+
+
+def _rewrite_known_good(candidate: Candidate, good_dir: Path) -> Path | None:
+    concepts = _concept_names(candidate)
+    files = sorted(path for path in good_dir.rglob("*") if path.is_file())
+    chosen: Path | None = None
+    new_text = ""
+    for path in files:
+        relative = path.relative_to(good_dir).as_posix()
+        try:
+            text = path.read_text(encoding="utf-8")
+        except (OSError, UnicodeError):
+            continue
+        renamed = _rename_local(text, _answer_suffix(candidate, relative, path), concepts)
+        if renamed is not None and renamed != text:
+            chosen = path
+            new_text = renamed
+            break
+    if chosen is None:
+        return None
+    temp = Path(tempfile.mkdtemp(prefix="slm-renamed-local-"))
+    for path in files:
+        relative = path.relative_to(good_dir)
+        dest = temp / relative
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        if path == chosen:
+            dest.write_text(new_text, encoding="utf-8")
+        else:
+            shutil.copyfile(path, dest)
+    return temp
+
+
+def _concept_names(candidate: Candidate) -> set[str]:
+    names: set[str] = set()
+    topic = _bare_label(candidate.topic) if candidate.topic else ""
+    if topic:
+        names.add(topic)
+    checks = candidate.spec.get("checks")
+    if isinstance(checks, list):
+        for check in checks:
+            if not isinstance(check, dict) or check.get("type") != "uses_concept":
+                continue
+            label = check.get("label")
+            if isinstance(label, str):
+                bare = _bare_label(label)
+                if bare:
+                    names.add(bare)
+    return names
+
+
+def _answer_suffix(candidate: Candidate, relative: str, path: Path) -> str:
+    checks = candidate.spec.get("checks")
+    if isinstance(checks, list):
+        for check in checks:
+            if not isinstance(check, dict) or check.get("type") != "uses_concept":
+                continue
+            if check.get("path") != relative:
+                continue
+            suffix = check.get("suffix")
+            if isinstance(suffix, str) and suffix:
+                return suffix if suffix.startswith(".") else f".{suffix}"
+    return path.suffix
+
+
+def _rename_local(text: str, suffix: str, concepts: set[str]) -> str | None:
+    if suffix.lower() != ".java":
+        return None
+    parser = _parser(suffix)
+    if parser is None or not text.strip():
+        return None
+    tree = parser.parse(text.encode("utf-8"))
+    for name in _local_names(tree.root_node, concepts):
+        new_name = name + "Renamed"
+        if new_name in concepts or new_name in _KEYWORDS or not new_name.isidentifier():
+            continue
+        spans = _identifier_spans(tree.root_node, name)
+        if not spans:
+            continue
+        data = text.encode("utf-8")
+        for start, end in sorted(spans, reverse=True):
+            data = data[:start] + new_name.encode("utf-8") + data[end:]
+        return data.decode("utf-8")
+    return None
+
+
+def _local_names(root, concepts: set[str]) -> list[str]:
+    found: list[str] = []
+
+    def walk(node, in_function: bool) -> None:
+        if node.type in _CLASS_NODES or node.type == "record_declaration":
+            in_function = False
+        if node.type in _SCOPE_NODES or node.type == "lambda_expression":
+            in_function = True
+        if node.type == "local_variable_declaration" or (in_function and node.type in _LOCAL_DECLS):
+            for ident in _declared_names(node):
+                if ident and ident not in concepts and ident not in _KEYWORDS:
+                    found.append(ident)
+        for child in node.children:
+            walk(child, in_function)
+
+    walk(root, False)
+    return found
+
+
+def _declared_names(node) -> list[str]:
+    names: list[str] = []
+    if node.type == "local_variable_declaration":
+        for child in node.children:
+            if child.type != "variable_declarator":
+                continue
+            for part in child.children:
+                if part.type == "identifier":
+                    names.append(_node_text(part))
+                    break
+        return names
+    for child in node.children:
+        if child.type == "identifier":
+            names.append(_node_text(child))
+            break
+    return names
+
+
+def _identifier_spans(root, name: str) -> list[tuple[int, int]]:
+    spans: list[tuple[int, int]] = []
+
+    def walk(node) -> None:
+        if node.type == "identifier" and _node_text(node) == name:
+            spans.append((node.start_byte, node.end_byte))
+            return
+        for child in node.children:
+            walk(child)
+
+    walk(root)
+    return spans
+
+
+def _node_text(node) -> str:
+    snippet = node.text
+    if not isinstance(snippet, bytes):
+        return ""
+    return snippet.decode("utf-8", errors="replace")
 
 
 def _write_record(record: Admission, directory: Path) -> None:

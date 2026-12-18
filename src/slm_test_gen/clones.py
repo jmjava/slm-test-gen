@@ -1,9 +1,13 @@
 """File near-copy checks for the training side and the exam side.
 
-Surface similarity follows The Stack: 5-grams, MinHash with 256 permutations,
-then exact Jaccard. Files above 0.85 are the same item. Whitespace does not
-make a second item. A renamed declaration with the same syntax shape is a
-semantic clone, which is the check Riddell, Ni, and Cohan run with Dolos.
+Surface similarity follows The Stack's 5-gram Jaccard threshold of 0.85.
+The comparison is exact: this exam fits in memory, and a MinHash estimate can
+miss a pair the exact ratio catches. ``minhash_jaccard`` remains the
+large-corpus estimator and is not the gate. A shorter span whose 5-grams sit
+inside a longer file is the same item even when Jaccard is diluted by the
+extra tokens. Whitespace does not make a second item. A renamed declaration
+with the same syntax shape is a semantic clone, which is the check Riddell,
+Ni, and Cohan run with Dolos.
 """
 
 from __future__ import annotations
@@ -35,9 +39,38 @@ def files_too_close(left: str, right: str, *, suffix: str = "") -> bool:
     if left_tokens and left_tokens == right_tokens:
         return True
     if len(left_tokens) >= MIN_TOKENS and len(right_tokens) >= MIN_TOKENS:
-        if jaccard(_shingles(left_tokens), _shingles(right_tokens)) > JACCARD:
+        left_grams = _shingles(left_tokens)
+        right_grams = _shingles(right_tokens)
+        if jaccard(left_grams, right_grams) > JACCARD:
+            return True
+        if containment(left_grams, right_grams) > JACCARD:
             return True
     return _same_shape(left, right, suffix)
+
+
+def containment(left: set[str], right: set[str]) -> float:
+    """Share of the smaller set that also appears in the larger set."""
+    if not left or not right:
+        return 0.0
+    smaller, larger = (left, right) if len(left) <= len(right) else (right, left)
+    return len(smaller & larger) / len(smaller)
+
+
+def shared_ngrams(left: str, right: str, n: int = 10) -> bool:
+    """True when the two texts share one n-gram. This is the overlap count, not the pass rule."""
+    if n < 1:
+        return False
+    left_grams = _ngrams(_TOKEN.findall(left), n)
+    right_grams = _ngrams(_TOKEN.findall(right), n)
+    if not left_grams or not right_grams:
+        return False
+    return bool(left_grams & right_grams)
+
+
+def _ngrams(tokens: list[str], n: int) -> set[str]:
+    if len(tokens) < n:
+        return set()
+    return {" ".join(tokens[index : index + n]) for index in range(len(tokens) - n + 1)}
 
 
 def jaccard(left: set[str], right: set[str]) -> float:

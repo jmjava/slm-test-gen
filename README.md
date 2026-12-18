@@ -66,7 +66,7 @@ That writes `usage/domain.json` and `usage/domain.md`. Freeze the markdown befor
 
 `split --usage usage/domain.json --out split/manifest.json --sources /path/to/checkouts --tasks split/tasks` holds out one caller of each concept, keeps at least one in training, and writes the freeze manifest plus exam candidates. `lora --exam-manifest split/manifest.json --sources /path/to/checkouts` rejects a training file that is a near-copy of an exam file.
 
-`lora --usage usage/domain.json` sets `weight` from `discovery.cited_file` and repeats the row that many times, capped by `--max-repeat` (default 8). A citation of `repo-a/src/Action.java` selects that source. A bare relative path uses the higher weight when more than one source has the file. Without `--usage`, instruct rows stay `id`, `topic`, `instruction`, and `response`. A file that is not in the report weighs 1.
+`lora --usage usage/domain.json` sets `weight` from `discovery.cited_file` and writes that row once. `--max-repeat` is accepted so older commands still run. A citation of `repo-a/src/Action.java` selects that source. A bare relative path uses the higher weight when more than one source has the file. Without `--usage`, instruct rows stay `id`, `topic`, `instruction`, and `response`. A file that is not in the report weighs 1.
 
 A concept is ranked when at least two files outside its package call it. The report keeps every such concept, so the count comes from the graphs. `cases --cases 5000` splits that budget across those concepts in proportion to their scores. One concept may receive 75 examples and another 110. The contract is in [docs/usage.md](docs/usage.md).
 

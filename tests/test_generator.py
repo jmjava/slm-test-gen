@@ -10,6 +10,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "src"))
@@ -19,7 +20,7 @@ from slm_test_gen.corpus import load_corpus, near_duplicate
 from slm_test_gen.graphify import commands
 from slm_test_gen.oracles import run_oracles, same_text
 from slm_test_gen.pack import load_candidate, load_pack
-from slm_test_gen.usage import analyze_graphs, plan_cases, weight_for
+from slm_test_gen.usage import _is_test, analyze_graphs, plan_cases, weight_for
 
 
 class GeneratorTest(unittest.TestCase):
@@ -472,8 +473,8 @@ class GeneratorTest(unittest.TestCase):
             )
             self.assertEqual(code, 0)
             rows = [json.loads(line) for line in weighted.read_text(encoding="utf-8").splitlines()]
-            self.assertEqual(len(rows), 2)
-            self.assertTrue(all(row["weight"] == 2 for row in rows))
+            self.assertEqual(len(rows), 1)
+            self.assertEqual(rows[0]["weight"], 2)
             self.assertTrue(all(set(row) == {"id", "topic", "instruction", "response", "weight"} for row in rows))
 
             plain = root / "plain.jsonl"
@@ -523,6 +524,40 @@ class GeneratorTest(unittest.TestCase):
         self.assertNotIn("Plugin", by_label)
         self.assertEqual(len(report["concepts"]), 1)
         self.assertIn("at least two", report["score"])
+
+    def test_extracted_production_calls_survive_the_picker(self) -> None:
+        graph = {
+            "nodes": [
+                {"id": "api", "label": "Client", "source_file": "dice/src/main/kotlin/com/example/Client.kt"},
+                {"id": "hidden", "label": "Engine", "source_file": "dice/src/main/kotlin/com/example/Engine.kt"},
+                {"id": "app", "label": "Main", "source_file": "dice/src/main/kotlin/com/example/app/Main.kt"},
+                {"id": "demo", "label": "Demo", "source_file": "dice/src/main/kotlin/com/example/app/Demo.kt"},
+                {"id": "third", "label": "Third", "source_file": "dice/dice/src/main/kotlin/com/example/app/Third.kt"},
+                {"id": "tested", "label": "ClientTest", "source_file": "dice/src/test/kotlin/com/example/app/ClientTest.kt"},
+                {"id": "guess", "label": "Guess", "source_file": "dice/src/main/kotlin/com/example/other/Guess.kt"},
+                {"id": "sibling", "label": "Sibling", "source_file": "dice/src/main/kotlin/com/example/Sibling.kt"},
+            ],
+            "edges": [
+                {"source": "app", "target": "api", "relation": "calls", "confidence": "EXTRACTED", "source_file": "dice/src/main/kotlin/com/example/app/Main.kt"},
+                {"source": "demo", "target": "api", "relation": "calls", "source_file": "dice/src/main/kotlin/com/example/app/Demo.kt"},
+                {"source": "third", "target": "api", "relation": "calls", "confidence": "EXTRACTED", "source_file": "dice/dice/src/main/kotlin/com/example/app/Third.kt"},
+                {"source": "tested", "target": "api", "relation": "calls", "confidence": "EXTRACTED", "source_file": "dice/src/test/kotlin/com/example/app/ClientTest.kt"},
+                {"source": "guess", "target": "api", "relation": "calls", "confidence": "INFERRED", "source_file": "dice/src/main/kotlin/com/example/other/Guess.kt"},
+                {"source": "sibling", "target": "hidden", "relation": "calls", "confidence": "EXTRACTED", "source_file": "dice/src/main/kotlin/com/example/Sibling.kt"},
+            ],
+        }
+        report = analyze_graphs([("graphify-out/dice/graphify-out/graph.json", graph)])
+        by_label = {item["label"]: item for item in report["concepts"]}
+        self.assertEqual(by_label["Client"]["score"], 3)
+        self.assertEqual(
+            by_label["Client"]["used_by"],
+            [
+                "dice/dice/src/main/kotlin/com/example/app/Demo.kt",
+                "dice/dice/src/main/kotlin/com/example/app/Main.kt",
+                "dice/dice/src/main/kotlin/com/example/app/Third.kt",
+            ],
+        )
+        self.assertNotIn("Engine", by_label)
 
     def test_file_equals_ignores_formatting(self) -> None:
         indented = "\n    MATCH (n)\n    RETURN n\n"
@@ -589,6 +624,223 @@ class GeneratorTest(unittest.TestCase):
             cases=185,
         )
         self.assertEqual([row["examples"] for row in weighted["rows"]], [75, 110])
+
+    def test_each_test_marker(self) -> None:
+        markers = {
+            "test/": "test/1.Unit/golden/GoldenModels.ts",
+            "test/ integration": "test/2.Integration/MovieRepository.ts",
+            "absolute test/": "/run/media/ubuntu/Shared/github/liberation-data/drivine/test/1.Unit/golden/GoldenModels.ts",
+            "module test/": "sample/test/support/IssueWorld.ts",
+            "src/integrationTest/": "lib/src/integrationTest/java/com/example/Flow.java",
+            "src/testFixtures/": "lib/src/testFixtures/kotlin/com/example/Fixture.kt",
+            "src/it/": "src/it/java/com/example/Flow.java",
+            "*IT.java": "src/main/java/com/example/FlowIT.java",
+            "*IT.kt": "src/main/kotlin/com/example/FlowIT.kt",
+            "*ITCase.java": "src/main/java/com/example/FlowITCase.java",
+            "__tests__/": "src/__tests__/widget.ts",
+            "src/test/": "src/test/java/com/example/Helper.java",
+            "src/commonTest/": "src/commonTest/kotlin/com/example/Helper.kt",
+            "src/androidTest/": "src/androidTest/java/com/example/Helper.java",
+            "src/jvmTest/": "src/jvmTest/kotlin/com/example/Helper.kt",
+            "src/jsTest/": "src/jsTest/kotlin/com/example/Helper.kt",
+            "src/iosTest/": "src/iosTest/kotlin/com/example/Helper.kt",
+            "tests/": "tests/helper.py",
+            "*Test.java": "src/main/java/com/example/WidgetTest.java",
+            "*Test.kt": "src/main/kotlin/com/example/WidgetTest.kt",
+            "*Test.kts": "src/main/kotlin/com/example/WidgetTest.kts",
+            "*Tests.java": "src/main/java/com/example/WidgetTests.java",
+            "*Tests.kt": "src/main/kotlin/com/example/WidgetTests.kt",
+            ".spec.ts": "src/widget.spec.ts",
+            ".test.ts": "src/widget.test.ts",
+            ".spec.tsx": "src/widget.spec.tsx",
+            ".test.tsx": "src/widget.test.tsx",
+            ".spec.js": "src/widget.spec.js",
+            ".test.js": "src/widget.test.js",
+            "test_*.py": "pkg/test_widget.py",
+            "*_test.py": "pkg/widget_test.py",
+        }
+        for marker, path in markers.items():
+            with self.subTest(marker=marker):
+                self.assertTrue(_is_test(path), path)
+
+    def test_src_main_package_named_test_is_production(self) -> None:
+        production = (
+            "src/main/java/com/example/test/Widget.java",
+            "module/src/main/kotlin/com/example/test/Widget.kt",
+            "src/main/java/com/example/Wait.java",
+            "src/main/java/com/example/Split.java",
+            "src/item/Foo.java",
+            "src/main/java/com/example/Widget.java",
+            "src/testing/Foo.ts",
+        )
+        for path in production:
+            with self.subTest(path=path):
+                self.assertFalse(_is_test(path), path)
+
+    def test_inferred_calls_do_not_count(self) -> None:
+        graph = self._call_graph(
+            "src/Client.kt",
+            [
+                ("src/app/Main.kt", "EXTRACTED"),
+                ("src/app/Demo.kt", "EXTRACTED"),
+                ("src/other/Guess.kt", "INFERRED"),
+            ],
+        )
+        report = analyze_graphs([("graphify-out/repo/graphify-out/graph.json", graph)])
+        client = self._concept(report, "Client")
+        self.assertEqual(client["score"], 2)
+        self.assertEqual(client["used_by"], ["repo/src/app/Demo.kt", "repo/src/app/Main.kt"])
+
+    def test_test_files_do_not_count(self) -> None:
+        graph = self._call_graph(
+            "src/Client.ts",
+            [
+                ("src/app/Main.ts", "EXTRACTED"),
+                ("src/app/Demo.ts", "EXTRACTED"),
+                ("test/2.Integration/MovieRepository.ts", "EXTRACTED"),
+            ],
+        )
+        report = analyze_graphs([("graphify-out/repo/graphify-out/graph.json", graph)])
+        client = self._concept(report, "Client")
+        self.assertEqual(client["score"], 2)
+        self.assertEqual(client["used_by"], ["repo/src/app/Demo.ts", "repo/src/app/Main.ts"])
+
+    def test_repo_named_module_doubles_a_source_root(self) -> None:
+        graph = self._call_graph(
+            "dice/src/main/kotlin/com/example/Client.kt",
+            [
+                ("dice/src/main/kotlin/com/example/app/Main.kt", "EXTRACTED"),
+                ("dice/src/main/kotlin/com/example/app/Demo.kt", "EXTRACTED"),
+            ],
+        )
+        report = analyze_graphs([("graphify-out/dice/graphify-out/graph.json", graph)])
+        client = self._concept(report, "Client")
+        self.assertEqual(client["score"], 2)
+        self.assertEqual(
+            client["used_by"],
+            [
+                "dice/dice/src/main/kotlin/com/example/app/Demo.kt",
+                "dice/dice/src/main/kotlin/com/example/app/Main.kt",
+            ],
+        )
+        self.assertEqual(report["qualify_ambiguous"], [])
+
+    def test_sources_root_selects_the_repo_module_layout(self) -> None:
+        kotlin = "class Client {\n    fun run(): String {\n        return \"ok\"\n    }\n}\n"
+        graph_name = "graphify-out/drivine/graphify-out/graph.json"
+        callers = ["drivine/src/app/Demo.kt", "drivine/src/app/Main.kt"]
+        doubled = ["drivine/" + path for path in callers]
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            nested = root / "nested"
+            self._write(nested / "drivine/drivine/src/Client.kt", kotlin)
+            for path in doubled:
+                self._write(nested / path, "")
+            nested_report = analyze_graphs(
+                [(graph_name, self._call_graph("drivine/src/Client.kt", [(path, "EXTRACTED") for path in callers]))],
+                sources=nested,
+            )
+            self.assertEqual(self._concept(nested_report, "Client")["used_by"], doubled)
+            self.assertEqual(nested_report["qualify_ambiguous"], [])
+
+            flat = root / "flat"
+            self._write(flat / "drivine/src/Client.kt", kotlin)
+            for path in callers:
+                self._write(flat / path, "")
+            flat_report = analyze_graphs(
+                [(graph_name, self._call_graph("src/Client.kt", [(path, "EXTRACTED") for path in callers]))],
+                sources=flat,
+            )
+            self.assertEqual(self._concept(flat_report, "Client")["used_by"], callers)
+            self.assertEqual(flat_report["qualify_ambiguous"], [])
+
+            both = root / "both"
+            self._write(both / "drivine/src/Client.kt", kotlin)
+            for path in callers:
+                self._write(both / path, "")
+                self._write(both / "drivine" / path, "")
+            both_report = analyze_graphs(
+                [(graph_name, self._call_graph("src/Client.kt", [(path, "EXTRACTED") for path in callers]))],
+                sources=both,
+            )
+            self.assertEqual(self._concept(both_report, "Client")["used_by"], doubled)
+            self.assertEqual(
+                {(item["relative"], item["reason"], item["chosen"]) for item in both_report["qualify_ambiguous"]},
+                {(path, "both", "drivine/" + path) for path in callers},
+            )
+
+            neither = root / "neither"
+            self._write(neither / "drivine/src/Client.kt", kotlin)
+            neither_report = analyze_graphs(
+                [(graph_name, self._call_graph("src/Client.kt", [(path, "EXTRACTED") for path in callers]))],
+                sources=neither,
+            )
+            self.assertEqual(self._concept(neither_report, "Client")["used_by"], doubled)
+            self.assertEqual(
+                {(item["relative"], item["reason"], item["chosen"]) for item in neither_report["qualify_ambiguous"]},
+                {(path, "neither", "drivine/" + path) for path in callers},
+            )
+
+    def test_strip_behind_module_counts_one_outside_caller(self) -> None:
+        graph = {
+            "nodes": [
+                {"id": "b", "label": "B", "source_file": "library/src/main/kotlin/com/example/B.kt"},
+                {"id": "a", "label": "A", "source_file": "module/src/main/kotlin/com/example/A.kt"},
+                {"id": "c", "label": "C", "source_file": "other/src/main/kotlin/com/other/C.kt"},
+            ],
+            "edges": [
+                {
+                    "source": "a",
+                    "target": "b",
+                    "relation": "calls",
+                    "confidence": "EXTRACTED",
+                    "source_file": "module/src/main/kotlin/com/example/A.kt",
+                },
+                {
+                    "source": "c",
+                    "target": "b",
+                    "relation": "calls",
+                    "confidence": "EXTRACTED",
+                    "source_file": "other/src/main/kotlin/com/other/C.kt",
+                },
+            ],
+        }
+        with patch("slm_test_gen.usage.REPEATED_USE", 1):
+            report = analyze_graphs([("graphify-out/repo/graphify-out/graph.json", graph)])
+        concept = self._concept(report, "B")
+        self.assertEqual(concept["score"], 1)
+        self.assertEqual(concept["internal"], 1)
+        self.assertEqual(concept["used_by"], ["repo/other/src/main/kotlin/com/other/C.kt"])
+
+    def _call_graph(self, concept: str, callers: list[tuple[str, str]]) -> dict:
+        nodes = [
+            {
+                "id": "api",
+                "label": "Client",
+                "source_file": concept,
+                "source_location": "L1",
+            }
+        ]
+        edges = []
+        for index, (path, confidence) in enumerate(callers):
+            nodes.append({"id": f"c{index}", "label": f"Caller{index}", "source_file": path})
+            edges.append(
+                {
+                    "source": f"c{index}",
+                    "target": "api",
+                    "relation": "calls",
+                    "confidence": confidence,
+                    "source_file": path,
+                }
+            )
+        return {"nodes": nodes, "edges": edges}
+
+    def _concept(self, report: dict, label: str) -> dict:
+        return {item["label"]: item for item in report["concepts"]}[label]
+
+    def _write(self, path: Path, text: str) -> None:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(text, encoding="utf-8")
 
     def _copy_candidate(self, source: Path, dest: Path) -> None:
         import shutil

@@ -10,7 +10,9 @@ import tempfile
 from dataclasses import dataclass
 from pathlib import Path
 
+from slm_test_gen.clones import files_too_close
 from slm_test_gen.pack import Candidate, Pack, dig
+from slm_test_gen.syntax import answer_uses
 
 
 @dataclass(frozen=True)
@@ -82,11 +84,31 @@ def _files(oracle: dict, candidate: Candidate, answer_dir: Path) -> OracleOutcom
         if not target.is_file():
             return OracleOutcome("fail", f"missing {rel}")
         kind = check.get("type")
+        actual = target.read_text(encoding="utf-8", errors="replace")
         if kind == "file_equals":
-            actual = target.read_text(encoding="utf-8", errors="replace")
             expected = check.get("expected_content")
             if not isinstance(expected, str) or not same_text(actual, expected):
                 return OracleOutcome("fail", f"{rel} does not equal expected_content")
+        elif kind == "uses_concept":
+            label = check.get("label")
+            suffix = str(check.get("suffix") or Path(rel).suffix)
+            training = check.get("training") if isinstance(check.get("training"), list) else []
+            if not isinstance(label, str):
+                return OracleOutcome("fail", f"{rel} does not call {label}")
+            reason = judge_answer(actual, suffix, label, [str(item) for item in training if isinstance(item, str)])
+            if reason:
+                return OracleOutcome("fail", f"{rel} {reason}")
+        elif kind == "project_test":
+            argv = check.get("argv")
+            if not isinstance(argv, list) or not argv:
+                return OracleOutcome("fail", f"{rel} has no project test")
+            outcome = _command(
+                {"argv": [str(part) for part in argv], "timeout_seconds": check.get("timeout_seconds")},
+                candidate,
+                answer_dir,
+            )
+            if outcome.status != "pass":
+                return outcome
         elif kind == "file_sha256":
             digest = hashlib.sha256(target.read_bytes()).hexdigest()
             if digest != check.get("expected_sha256"):
@@ -94,6 +116,24 @@ def _files(oracle: dict, candidate: Candidate, answer_dir: Path) -> OracleOutcom
         else:
             return OracleOutcome("error", f"unknown file check {kind}")
     return OracleOutcome("pass", "file checks matched")
+
+
+def judge_answer(source: str, suffix: str, label: str, training: list[str] | None = None) -> str:
+    """Empty when the answer may pass. A reason when it must fail.
+
+    A fenced answer is judged on the first code block. A call through a typed
+    variable passes. A near-copy of a training caller fails even when that
+    call is present. This is the checker the lab runs.
+    """
+    from slm_test_gen.judge import extract_answer
+
+    source = extract_answer(source)
+    if not answer_uses(source, suffix, label):
+        return f"does not call {label}"
+    for item in training or []:
+        if item and files_too_close(source, item, suffix=suffix):
+            return "near-copy of a training caller"
+    return ""
 
 
 def same_text(actual: str, expected: str) -> bool:

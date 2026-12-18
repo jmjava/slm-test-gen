@@ -14,15 +14,17 @@ Riddell, Martin, Ansong Ni, and Arman Cohan. 2024. "Quantifying Contamination in
 
 Code: https://github.com/yale-nlp/code-llm-contamination
 
-Models score higher on benchmark items whose solutions appear in pretraining. Their match is substring Levenshtein distance plus Dolos semantic clone detection, not file identity alone. The file near-copy check follows that finding. The released pipeline is the code above.
+Models score higher on benchmark items whose solutions appear in pretraining. The surface step is RapidFuzz, then Dolos. Do not upload the sealed exam. The released pipeline is the code above.
 
 ## Near-duplicates in a code corpus
 
 Kocetkov, Denis, Raymond Li, Loubna Ben Allal, Jia Li, Chenghao Mou, Carlos Muñoz Ferrandis, Yacine Jernite, Margaret Mitchell, Sean Hughes, Thomas Wolf, Dzmitry Bahdanau, Leandro von Werra, and Harm de Vries. 2022. "The Stack: 3 TB of Permissively Licensed Source Code." arXiv:2211.15533. https://arxiv.org/abs/2211.15533
 
-Near-duplicate procedure and implementation: MinHash with 256 permutations, 5-grams, then Jaccard similarity above 0.85. https://github.com/bigcode-project/bigcode-dataset/blob/main/near_deduplication/minhash_deduplication.py
+Near-duplicate code lives under `near_deduplication`: MinHash with 256 permutations, 5-grams, Jaccard 0.85. https://github.com/bigcode-project/bigcode-dataset/blob/main/near_deduplication/minhash_deduplication.py
 
-That is the file-text threshold the design uses between a training file and an exam file.
+Code: https://github.com/bigcode-project/bigcode-dataset
+
+Exact Jaccard is the gate at this corpus size. `preprocessing/filtering.py` does not drop test files. `decontamination/find_substrings.py` drops a training file that contains a benchmark solution or docstring.
 
 ## Contamination-aware code evaluation
 
@@ -42,13 +44,15 @@ Proceedings: https://proceedings.neurips.cc/paper_files/paper/2023/hash/43e9d647
 
 Code: https://github.com/evalplus/evalplus
 
-A pass is functional correctness under tests, including tests meant to reject a plausible wrong answer. `known_good` must pass and `known_bad` must fail.
+A pass is functional correctness under tests. Extra tests change which programs pass. `known_good` must pass and `known_bad` must fail.
+
+The exam check this repository runs is `uses_concept`: the answer parses, and a call names the concept. A second caller that still makes that call passes. A comment that only mentions the name fails. EvalPlus, LiveCodeBench, BigCodeBench, and SWE-bench would go one step further and execute the project's tests. Those tests are not run here. `file_equals` is the formatting comparison, and it is not this pass rule.
 
 ## Solution text inside the prompt
 
 Aleithan, Reem, Haoran Xue, Mohammad Mahdi Mohajer, Elijah Nnorom, Gias Uddin, and Song Wang. 2024. "SWE-Bench+: Enhanced Coding Benchmark for LLMs." arXiv:2410.06992. https://arxiv.org/abs/2410.06992
 
-A large share of SWE-bench successes had the solution in the issue or the comments, and the tests were sometimes too weak to reject a wrong patch. The prompt must not contain `known_good`, and `known_bad` must fail for a real difference.
+Solution text in the prompt and weak tests accept a wrong patch. This paper is distinct from SWE-bench. The prompt must not contain `known_good`, and `known_bad` must fail for a real difference.
 
 ## Usage examples from program graphs
 
@@ -56,4 +60,95 @@ Shetty, Manish, Koushik Sen, and Ion Stoica. 2023. "CodeScholar: Growing Idiomat
 
 Code: https://github.com/manishshettym/codescholar
 
-Idiomatic examples are the API uses that recur. Ranking by outside-package call counts is this repository's version of that selection. Graphify supplies the graphs. `analyze` supplies the counts.
+An idiom comes from a program graph, not a whole file. Ranking by outside-package call counts is this repository's version of that selection. Graphify supplies the graphs. `analyze` supplies the counts.
+
+## Duplication
+
+Allamanis, Miltiadis. 2019. "The Adverse Effects of Code Duplication in Machine Learning Models of Code." In *Proceedings of the 2019 ACM SIGPLAN International Symposium on New Ideas, New Paradigms, and Reflections on Programming and Software (Onward!)*. https://doi.org/10.1145/3359591.3359735 Also arXiv:1812.06469. https://arxiv.org/abs/1812.06469
+
+A duplicated corpus inflates a reported score. The split keeps each file on one side, and the manifest records exam files that share a 10-gram with a training file.
+
+## Idioms
+
+Allamanis, Miltiadis, and Charles Sutton. 2014. "Mining Idioms from Source Code." In *Proceedings of the 22nd ACM SIGSOFT International Symposium on Foundations of Software Engineering (FSE)*. https://doi.org/10.1145/2635868.2635901 https://dl.acm.org/doi/10.1145/2635868.2635901
+
+An idiom is a recurring syntactic fragment, not a whole file. The training example is the caller span.
+
+## Diverse calls and decontamination
+
+Zhuo, Terry Yue, Minh Chien Vu, Jenny Chim, Han Hu, Wenhao Yu, Ratnadira Widyasari, Imam Nur Bani Yusuf, Haolan Zhan, Junda He, Indraneil Paul, and others. 2024. "BigCodeBench: Benchmarking Code Generation with Diverse Function Calls and Complex Instructions." arXiv:2406.15877. https://arxiv.org/abs/2406.15877
+
+Code: https://github.com/bigcode-project/bigcodebench
+
+The task is to call the libraries and pass the tests. Decontamination is a 10-gram overlap of the natural-language prompt. `decontamination/n_gram_check.py` flags a prompt that shares a 10-gram with a pretraining corpus. The manifest records that overlap between exam files and training files as `shared_10gram_pairs`. `pretraining_overlap` records a 10-gram overlap between exam files and a corpus directory when `split --corpus` supplies one, together with `corpus_root` and `corpus_sha256`. With no corpus directory the field is `not_configured`.
+
+## Issue tests
+
+Jimenez, Carlos E., John Yang, Alexander Wettig, Shunyu Yao, Kexin Pei, Ofir Press, and Karthik R. Narasimhan. 2024. "SWE-bench: Can Language Models Resolve Real-world Github Issues?" In *The Twelfth International Conference on Learning Representations* (ICLR 2024). arXiv:2310.06770. https://arxiv.org/abs/2310.06770 https://openreview.net/forum?id=VTF8yNQM66
+
+Code: https://github.com/SWE-bench/SWE-bench
+
+A patch passes when tests that failed start passing. `project_test` is that command when a task carries one.
+
+## Semantic clones
+
+Maertens et al. 2024. Dolos. SoftwareX. https://doi.org/10.1016/j.softx.2024.101755
+
+Code: https://github.com/dodona-edu/dolos
+
+Dolos is the semantic clone detector cited by Riddell, Ni, and Cohan. Full given names were not confirmed, so the citation follows the README and names Maertens et al. Local CLI only. Do not send the exam to https://dolos.ugent.be.
+
+## Instruction rows from a snippet
+
+Wei, Yuxiang, Zhe Wang, Jiawei Liu, Yifeng Ding, and Lingming Zhang. 2023. "Magicoder: Empowering Code Generation with OSS-Instruct." arXiv:2312.02120. https://arxiv.org/abs/2312.02120
+
+A seed snippet inspires a new task and a new solution. The seed snippet is not the target string.
+
+Ahmad, Wasi Uddin, Aleksander Ficek, Mehrzad Samadi, Jocelyn Huang, Vahid Noroozi, Somshubra Majumdar, and Boris Ginsburg. 2025. "OpenCodeInstruct: A Large-scale Instruction Tuning Dataset for Code LLMs." arXiv:2504.04030. https://arxiv.org/abs/2504.04030
+
+Rows are kept when tests pass, and n-gram overlap with the benchmarks is removed.
+
+## The coder family's post-training
+
+Hui, Binyuan, Jian Yang, Zeyu Cui, Jiaxi Yang, and the Qwen Team. 2024. "Qwen2.5-Coder Technical Report." arXiv:2409.12186. https://arxiv.org/abs/2409.12186
+
+A snippet is kept when it parses. Self-contained snippets are kept when generated tests pass. Supervised fine-tuning then keeps the best of several samples. A later preference step uses execution feedback. Do not transfer the 0.5B–7B QLoRA HumanEval deltas onto the 51 GB model. This study's fit has not run those steps. The call check is the part in this repository. `upstream_behavior` can run an Embabel Verbosity test and a Drivine spec. `split` writes tasks with `behavior_test: not_configured` and leaves `project_check` unset.
+
+## Qwen3-Coder-Next
+
+Qwen Team. "Qwen3-Coder-Next." Model card: https://ollama.com/library/qwen3-coder-next and https://huggingface.co/Qwen/Qwen3-Coder-Next
+
+Technical report: https://github.com/QwenLM/Qwen3-Coder/blob/main/qwen3_coder_next_tech_report.pdf
+
+The local tag for this study is `qwen3-coder-next:latest`. The card describes an 80B-parameter model with 3B parameters active per token. The Ollama library page and the Hugging Face model card were both retrieved, and the technical-report PDF is the file linked from the Hugging Face citation on the official Qwen GitHub repository.
+
+## Memory gate
+
+The untrained score waits until MemAvailable is at least 56,000,000 kB. That bound is this study's own. The `qwen3-coder-next:latest` Q4_K_M blob is about 51 GB, and the gate leaves headroom above that blob.
+
+## Graphify
+
+Graphify Labs. graphify, Python distribution `graphifyy` 0.9.129. https://github.com/Graphify-Labs/graphify
+
+Commit `464e551a0dea57f821965c5b2085ab0aa99dfc53`: https://github.com/Graphify-Labs/graphify/commit/464e551a0dea57f821965c5b2085ab0aa99dfc53
+
+The version was read from the installed distribution with `importlib.metadata`. The lab records the same version and commit. `analyze` uses the graphs Graphify writes.
+
+## Tree-sitter
+
+Versions below were read from the slm-test-gen virtualenv with `importlib.metadata`. `checker_hash` covers these distributions, which are the parser and the grammars `syntax.py` imports:
+
+- tree-sitter 0.25.2. https://tree-sitter.github.io/tree-sitter/ https://github.com/tree-sitter/py-tree-sitter
+- tree-sitter-java 0.23.5. https://github.com/tree-sitter/tree-sitter-java
+- tree-sitter-javascript 0.25.0. https://github.com/tree-sitter/tree-sitter-javascript
+- tree-sitter-kotlin 1.1.0. https://github.com/tree-sitter-grammars/tree-sitter-kotlin
+- tree-sitter-python 0.25.0. https://github.com/tree-sitter/tree-sitter-python
+- tree-sitter-typescript 0.23.2. https://github.com/tree-sitter/tree-sitter-typescript
+
+## Mockito inline mock maker
+
+Mockito. "Mocking final types, enums and final methods." https://javadoc.io/static/org.mockito/mockito-core/5.21.0/org/mockito/org/mockito/Mockito.html
+
+Source: https://github.com/mockito/mockito/blob/main/mockito-core/src/main/java/org/mockito/Mockito.java
+
+The inline mock maker mocks a final class. Since Mockito 5.0.0 it is the default mock maker. The Embabel `Verbosity` check spies that final Kotlin data class with `Mockito.spy` and verifies `getDebug`.
