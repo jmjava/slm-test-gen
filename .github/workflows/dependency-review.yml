@@ -12,8 +12,22 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - uses: actions/dependency-review-action@v4
+      - name: Dependency review
+        id: review
+        continue-on-error: true
+        uses: actions/dependency-review-action@v4
         with:
           fail-on-severity: high
           fail-on-scopes: runtime,unknown
           license-check: false
+      - name: Skip when dependency graph unavailable
+        if: steps.review.outcome == 'failure'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set +e
+          gh api "repos/${GITHUB_REPOSITORY}/dependency-graph/compare/${{ github.event.pull_request.base.sha }}...${{ github.event.pull_request.head.sha }}" >/tmp/dg.json
+          code=$?
+          set -e
+          if [ "$code" -eq 0 ]; then exit 1; fi
+          echo "Dependency graph not enabled; skipping."
