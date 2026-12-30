@@ -15,3 +15,13 @@ build-backend = "setuptools.build_meta"
 
 [tool.setuptools.packages.find]
 where = ["src"]
+
+[project.optional-dependencies]
+test = [
+  "tree-sitter>=0.24",
+  "tree-sitter-python>=0.23",
+  "tree-sitter-java>=0.23",
+  "tree-sitter-kotlin>=0.3",
+  "tree-sitter-typescript>=0.23",
+  "tree-sitter-javascript>=0.23",
+]
